@@ -14,7 +14,7 @@ const _store = FlutterSecureStorage();
 enum PinResult { ok, wrong, locked }
 
 String _hash(String salt, String pin) {
-  var d = utf8.encode('$salt:$pin');
+  List<int> d = utf8.encode('$salt:$pin');
   for (var i = 0; i < 20000; i++) {
     d = sha256.convert([...d, ...utf8.encode(salt)]).bytes;
   }
