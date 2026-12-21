@@ -11,8 +11,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check repo files and gradlew
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.0'
+          channel: 'stable'
+
+      - run: flutter pub get
+
+      - name: Build APK and inspect build folder
         run: |
-          pwd
-          ls -la
-          find . -maxdepth 3 -name "gradlew" -o -name "build.gradle.kts" || true
+          flutter build apk --release || true
+          ls -la build/ || true
+          ls -la build/app/outputs/ || true
