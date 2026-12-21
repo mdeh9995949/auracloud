@@ -23,7 +23,9 @@ jobs:
 
       - run: flutter pub get
 
-      - run: flutter build apk --release || true
-
-      - name: Find APK anywhere in build
-        run: find build -type f -name "*.apk" || true
+      - name: Build release APK via Gradle
+        run: |
+          cd android
+          ./gradlew assembleRelease
+          cd ..
+          find android/app/build/outputs/apk -type f -name "*.apk" || true
