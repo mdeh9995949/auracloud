@@ -25,6 +25,6 @@ jobs:
 
       - name: Build APK and inspect build folder
         run: |
-          flutter build apk --release || true
+          flutter build apk --release --verbose || true
           ls -la build/ || true
           ls -la build/app/outputs/ || true
