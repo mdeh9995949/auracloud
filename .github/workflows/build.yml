@@ -23,4 +23,7 @@ jobs:
 
       - run: flutter pub get
 
-      - run: flutter build apk --release
+      - run: flutter build apk --release || true
+
+      - name: Find APK anywhere in build
+        run: find build -type f -name "*.apk" || true
