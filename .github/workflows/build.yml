@@ -25,7 +25,10 @@ jobs:
 
       - run: flutter build apk --release
 
+      - name: Find generated APK files
+        run: find build -name "*.apk" -print
+
       - uses: actions/upload-artifact@v4
         with:
           name: AuraCloud-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/*.apk
