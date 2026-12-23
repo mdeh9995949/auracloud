@@ -5,11 +5,24 @@ on:
   push:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Add TDLib libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID=$(gh run list --workflow tdlib.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$RUN_ID" --name tdlib-jniLibs --dir android/app/src/main/jniLibs
+          test -f android/app/src/main/jniLibs/arm64-v8a/libtdjson.so
+          test -f android/app/src/main/jniLibs/armeabi-v7a/libtdjson.so
 
       - uses: actions/setup-java@v4
         with:
@@ -24,7 +37,7 @@ jobs:
       - run: flutter pub get
 
       - name: Build release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --target-platform android-arm,android-arm64
 
       - uses: actions/upload-artifact@v4
         with:
