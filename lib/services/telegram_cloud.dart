@@ -393,7 +393,12 @@ class TelegramCloud {
               ..._topic(folder.threadId),
               'input_message_content': {
                 '@type': 'inputMessageDocument',
-                'document': {'@type': 'inputFileLocal', 'path': split.parts[i].path},
+                // TDLib 1.8.71+ wraps the file in inputDocument.
+                'document': {
+                  '@type': 'inputDocument',
+                  'document': {'@type': 'inputFileLocal', 'path': split.parts[i].path},
+                  'disable_content_type_detection': true, // keep photos/videos as original files
+                },
                 'caption': {'@type': 'formattedText', 'text': caption},
               },
             });
