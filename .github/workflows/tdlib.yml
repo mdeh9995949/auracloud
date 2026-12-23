@@ -1,0 +1,30 @@
+name: Build TDLib
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tdlib:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build from official TDLib source
+        run: |
+          git clone --depth 1 https://github.com/tdlib/td.git
+          cd td/example/android
+          docker build --build-arg TDLIB_INTERFACE=JSON --output tdlib .
+
+      - name: Collect libraries
+        run: |
+          unzip -q td/example/android/tdlib/tdlib.zip -d unpacked
+          mkdir jniLibs
+          for abi in arm64-v8a armeabi-v7a; do
+            cp -r "$(find unpacked -type d -path "*libs/$abi")" jniLibs/
+          done
+          ls -lhR jniLibs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdlib-jniLibs
+          path: jniLibs
+          if-no-files-found: error
+          retention-days: 90
