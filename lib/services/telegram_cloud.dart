@@ -255,6 +255,19 @@ class TelegramCloud {
       };
   int _topicId(Map i) => (i['message_thread_id'] ?? i['forum_topic_id']) as int;
 
+  /// Supergroup id if [id] is a group (not a channel) with the storage title, else null.
+  Future<int?> _storageGroup(int id) async {
+    try {
+      final c = await td.call({'@type': 'getChat', 'chat_id': id});
+      final type = c['type'];
+      if (c['title'] != kStorageTitle || type?['@type'] != 'chatTypeSupergroup') return null;
+      if (type['is_channel'] == true) return null;
+      return type['supergroup_id'] as int;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Finds or creates the private forum group, then makes sure a "Backups" folder exists.
   Future<void> ensureStorage() async {
     final p = await SharedPreferences.getInstance();
@@ -262,25 +275,30 @@ class TelegramCloud {
     final me = await td.call({'@type': 'getMe'});
     partSize = me['is_premium'] == true ? kPartBytesPremium : kPartBytesFree;
 
-    chatId = p.getInt('storage_chat');
-    if (chatId != null) {
-      try {
-        final c = await td.call({'@type': 'getChat', 'chat_id': chatId});
-        if (c['title'] != kStorageTitle) chatId = null;
-      } catch (_) {
-        chatId = null;
-      }
-    }
+    // Only a real group can hold Topics, so channels are always skipped.
+    chatId = null;
+    final saved = p.getInt('storage_chat');
+    if (saved != null && await _storageGroup(saved) != null) chatId = saved;
+
     if (chatId == null) {
-      final found = await td.call({'@type': 'searchChats', 'query': kStorageTitle, 'limit': 10});
-      for (final id in (found['chat_ids'] as List? ?? const [])) {
-        final c = await td.call({'@type': 'getChat', 'chat_id': id});
-        if (c['title'] == kStorageTitle && c['type']?['@type'] == 'chatTypeSupergroup') {
-          chatId = id as int;
-          break;
+      // Load the chat list first, so that existing groups can be found.
+      try {
+        for (var i = 0; i < 50; i++) {
+          await td.call({'@type': 'loadChats', 'chat_list': {'@type': 'chatListMain'}, 'limit': 100});
         }
+      } catch (_) {} // TDLib returns an error once everything is loaded
+      for (final method in ['searchChats', 'searchChatsOnServer']) {
+        final found = await td.call({'@type': method, 'query': kStorageTitle, 'limit': 20});
+        for (final id in (found['chat_ids'] as List? ?? const [])) {
+          if (await _storageGroup(id as int) != null) {
+            chatId = id;
+            break;
+          }
+        }
+        if (chatId != null) break;
       }
     }
+
     if (chatId == null) {
       final c = await td.call({
         '@type': 'createNewSupergroupChat',
@@ -290,6 +308,21 @@ class TelegramCloud {
         'description': 'Private AuraCloud storage',
       });
       chatId = c['id'] as int;
+    }
+
+    // Folders are forum topics: switch Topics on if the group does not have them.
+    final groupId = await _storageGroup(chatId!);
+    if (groupId == null) {
+      throw TdException(0, 'Storage chat is not a group. Create a group named "$kStorageTitle" with Topics on.');
+    }
+    final group = await td.call({'@type': 'getSupergroup', 'supergroup_id': groupId});
+    if (group['is_forum'] != true) {
+      await td.call({
+        '@type': 'toggleSupergroupIsForum',
+        'supergroup_id': groupId,
+        'is_forum': true,
+        'has_forum_tabs': false,
+      });
     }
     await p.setInt('storage_chat', chatId!);
     await ensureFolder(kBackupsFolder, colorIdx: 3);
