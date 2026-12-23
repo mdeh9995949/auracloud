@@ -1,34 +1,22 @@
-name: Build AuraCloud APK
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
 
-on:
-  workflow_dispatch:
-  push:
-    branches: [ "main" ]
+val newBuildDir: Directory = rootProject.layout.buildDirectory.dir("../../build").get()
+rootProject.layout.buildDirectory.value(newBuildDir)
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+subprojects {
+    val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
+    project.layout.buildDirectory.value(newSubprojectBuildDir)
+}
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+subprojects {
+    project.evaluationDependsOn(":app")
+}
 
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.29.0'
-          channel: 'stable'
-
-      - run: flutter pub get
-
-      - name: Build release APK cleanly
-        run: |
-          mkdir -p ~/.gradle
-          echo "org.gradle.vfs.watch=false" >> ~/.gradle/gradle.properties
-          echo "org.gradle.daemon=false" >> ~/.gradle/gradle.properties
-          flutter clean
-          flutter pub get
-          flutter build apk --release --no-tree-shake-icons
-          find build -type f -name "*.apk"
+tasks.register<Delete>("clean") {
+    delete(rootProject.layout.buildDirectory)
+}
