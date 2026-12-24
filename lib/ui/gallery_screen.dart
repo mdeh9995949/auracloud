@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import '../main.dart' show cloud, openCloudFile;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import '../main.dart' show cleanShared, cloud, openCloudFile;
 import '../services/telegram_cloud.dart';
+import 'common.dart';
 
 const _photoExt = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'};
 const _maxFullDownload = 10 * 1024 * 1024; // bigger photos without a thumbnail show an icon
@@ -27,6 +30,74 @@ class _GalleryScreenState extends State<GalleryScreen> {
   Map<DateTime, List<CloudFile>> days = {};
   bool loading = true;
   String? error;
+  final selected = <int, CloudFile>{}; // by message id
+  String? busy; // progress text while sharing or deleting
+
+  void _toggle(CloudFile f) {
+    if (busy != null) return;
+    final id = f.messageIds.first;
+    setState(() => selected.containsKey(id) ? selected.remove(id) : selected[id] = f);
+  }
+
+  Future<void> _shareSelected() async {
+    final files = selected.values.toList();
+    if (files.length > 30) {
+      toast('Select up to 30 photos to share at once.');
+      return;
+    }
+    try {
+      await cleanShared();
+      final root = '${(await getTemporaryDirectory()).path}/aura_share/${DateTime.now().millisecondsSinceEpoch}';
+      final copies = <XFile>[];
+      for (var i = 0; i < files.length; i++) {
+        if (!mounted) return;
+        setState(() => busy = 'Preparing ${i + 1} of ${files.length}…');
+        final f = files[i];
+        final file = await cloud.download(f);
+        final dir = await Directory('$root/$i').create(recursive: true);
+        copies.add(XFile((await file.copy('${dir.path}/${f.name.replaceAll('/', '_')}')).path));
+        // Drop the downloaded copy, unless the grid is showing it.
+        if (f.fileIds.length == 1 && !_paths.containsValue(file.path)) {
+          try {
+            await cloud.td.call({'@type': 'deleteFile', 'file_id': f.fileIds.first});
+          } catch (_) {} // only cache cleanup
+        }
+      }
+      await Share.shareXFiles(copies);
+      if (mounted) setState(selected.clear);
+    } catch (e) {
+      toast('Share failed: $e');
+    } finally {
+      if (mounted) setState(() => busy = null);
+    }
+  }
+
+  Future<void> _deleteSelected() async {
+    final files = selected.values.toList();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Delete ${files.length} photo${files.length == 1 ? '' : 's'}?'),
+        content: const Text('They will be removed from Telegram. This cannot be undone.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      for (var i = 0; i < files.length; i++) {
+        if (mounted) setState(() => busy = 'Deleting ${i + 1} of ${files.length}…');
+        await cloud.deleteFile(files[i]);
+      }
+    } catch (e) {
+      toast('Delete failed: $e');
+    }
+    selected.clear();
+    await _load();
+    if (mounted) setState(() => busy = null);
+  }
 
   @override
   void initState() {
@@ -54,8 +125,22 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Gallery')),
+  Widget build(BuildContext context) => PopScope(
+        canPop: selected.isEmpty && busy == null,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && busy == null) setState(selected.clear);
+        },
+        child: Scaffold(
+        appBar: selected.isEmpty
+            ? AppBar(title: const Text('Gallery'))
+            : AppBar(
+                leading: IconButton(icon: const Icon(Icons.close), onPressed: busy == null ? () => setState(selected.clear) : null),
+                title: Text(busy ?? '${selected.length} selected'),
+                actions: [
+                  IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: busy == null ? _shareSelected : null),
+                  IconButton(icon: const Icon(Icons.delete), tooltip: 'Delete', onPressed: busy == null ? _deleteSelected : null),
+                ],
+              ),
         body: loading
             ? const Center(child: CircularProgressIndicator())
             : RefreshIndicator(
@@ -80,13 +165,23 @@ class _GalleryScreenState extends State<GalleryScreen> {
                       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                           crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
                       delegate: SliverChildBuilderDelegate(
-                        (_, i) => _Tile(day.value[i], key: ValueKey(day.value[i].messageIds.first)),
+                        (_, i) {
+                          final f = day.value[i];
+                          return _Tile(
+                            f,
+                            key: ValueKey(f.messageIds.first),
+                            selected: selected.containsKey(f.messageIds.first),
+                            onTap: () => selected.isEmpty ? openCloudFile(context, f) : _toggle(f),
+                            onLongPress: () => _toggle(f),
+                          );
+                        },
                         childCount: day.value.length,
                       ),
                     ),
                   ],
                 ]),
               ),
+      ),
       );
 }
 
@@ -111,7 +206,9 @@ Future<String?> _picture(CloudFile f) async {
 
 class _Tile extends StatefulWidget {
   final CloudFile file;
-  const _Tile(this.file, {super.key});
+  final bool selected;
+  final VoidCallback onTap, onLongPress;
+  const _Tile(this.file, {super.key, required this.selected, required this.onTap, required this.onLongPress});
   @override
   State<_Tile> createState() => _TileState();
 }
@@ -156,13 +253,21 @@ class _TileState extends State<_Tile> {
 
   @override
   Widget build(BuildContext context) => GestureDetector(
-        onTap: () => openCloudFile(context, widget.file),
-        child: ColoredBox(
-          color: Colors.white10,
-          child: path != null
-              ? Image.file(File(path!), fit: BoxFit.cover, cacheWidth: 360,
-                  errorBuilder: (_, __, ___) => const Icon(Icons.broken_image))
-              : Center(child: Icon(failed ? Icons.broken_image : Icons.image)),
-        ),
+        onTap: widget.onTap,
+        onLongPress: widget.onLongPress,
+        child: Stack(fit: StackFit.expand, children: [
+          ColoredBox(
+            color: Colors.white10,
+            child: path != null
+                ? Image.file(File(path!), fit: BoxFit.cover, cacheWidth: 360,
+                    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image))
+                : Center(child: Icon(failed ? Icons.broken_image : Icons.image)),
+          ),
+          if (widget.selected)
+            const ColoredBox(
+              color: Colors.black45,
+              child: Align(alignment: Alignment.topRight, child: Padding(padding: EdgeInsets.all(4), child: Icon(Icons.check_circle, color: Colors.white))),
+            ),
+        ]),
       );
 }
