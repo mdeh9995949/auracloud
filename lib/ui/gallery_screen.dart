@@ -1,9 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
-import '../main.dart' show cleanShared, cloud, openCloudFile;
+import '../main.dart' show cloud, makeAllOffline, openCloudFile, shareCloudFiles;
 import '../services/telegram_cloud.dart';
 import 'common.dart';
 
@@ -39,36 +37,33 @@ class _GalleryScreenState extends State<GalleryScreen> {
     setState(() => selected.containsKey(id) ? selected.remove(id) : selected[id] = f);
   }
 
+  void _progress(String text) {
+    if (mounted) setState(() => busy = text);
+  }
+
   Future<void> _shareSelected() async {
-    final files = selected.values.toList();
-    if (files.length > 30) {
-      toast('Select up to 30 photos to share at once.');
-      return;
+    _progress('Preparing…');
+    final ok = await shareCloudFiles(selected.values.toList(), _progress, keep: _paths.values);
+    if (mounted) {
+      setState(() {
+        busy = null;
+        if (ok) selected.clear();
+      });
     }
+  }
+
+  Future<void> _offlineSelected() async {
+    _progress('Saving…');
     try {
-      await cleanShared();
-      final root = '${(await getTemporaryDirectory()).path}/aura_share/${DateTime.now().millisecondsSinceEpoch}';
-      final copies = <XFile>[];
-      for (var i = 0; i < files.length; i++) {
-        if (!mounted) return;
-        setState(() => busy = 'Preparing ${i + 1} of ${files.length}…');
-        final f = files[i];
-        final file = await cloud.download(f);
-        final dir = await Directory('$root/$i').create(recursive: true);
-        copies.add(XFile((await file.copy('${dir.path}/${f.name.replaceAll('/', '_')}')).path));
-        // Drop the downloaded copy, unless the grid is showing it.
-        if (f.fileIds.length == 1 && !_paths.containsValue(file.path)) {
-          try {
-            await cloud.td.call({'@type': 'deleteFile', 'file_id': f.fileIds.first});
-          } catch (_) {} // only cache cleanup
-        }
-      }
-      await Share.shareXFiles(copies);
-      if (mounted) setState(selected.clear);
+      await makeAllOffline(selected.values.toList(), _progress);
     } catch (e) {
-      toast('Share failed: $e');
-    } finally {
-      if (mounted) setState(() => busy = null);
+      toast('Could not save: $e');
+    }
+    if (mounted) {
+      setState(() {
+        busy = null;
+        selected.clear();
+      });
     }
   }
 
@@ -137,6 +132,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                 leading: IconButton(icon: const Icon(Icons.close), onPressed: busy == null ? () => setState(selected.clear) : null),
                 title: Text(busy ?? '${selected.length} selected'),
                 actions: [
+                  IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Save for offline', onPressed: busy == null ? _offlineSelected : null),
                   IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: busy == null ? _shareSelected : null),
                   IconButton(icon: const Icon(Icons.delete), tooltip: 'Delete', onPressed: busy == null ? _deleteSelected : null),
                 ],
