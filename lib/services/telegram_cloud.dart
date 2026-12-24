@@ -414,8 +414,8 @@ class TelegramCloud {
       });
 
   /// Lists logical files (parts merged). [folder] == null searches every folder.
-  Future<List<CloudFile>> listFiles({CloudFolder? folder, String query = '', bool trashed = false}) async {
-    final trash = await _trashIds();
+  Future<List<CloudFile>> listFiles({CloudFolder? folder, String query = '', String box = ''}) async {
+    final boxes = await _boxes();
     final groups = <String, List<Map<String, dynamic>>>{};
     var from = 0;
     for (var page = 0; page < 100; page++) {
@@ -459,7 +459,7 @@ class TelegramCloud {
       final name = g.first['name'] as String;
       if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
       final first = '${g.first['mid']}';
-      if (trash.contains(first) != trashed) continue;
+      if ((boxes[first] ?? '') != box) continue;
       out.add(CloudFile(name, g.first['size'] as int, g.first['date'] as int, g.first['tid'] as int,
           [for (final e in g) e['fid'] as int], [for (final e in g) e['mid'] as int]));
     }
@@ -490,27 +490,37 @@ class TelegramCloud {
         return joined;
       });
 
-  // Trash is a list kept on this phone; the file stays in Telegram until deleted forever.
-  Future<Set<String>> _trashIds() async {
+  // Trash, Archive and Hidden are lists kept on this phone; the file stays in Telegram.
+  static const _boxNames = ['trash', 'archive', 'hidden'];
+
+  /// Message id -> the box it was moved to.
+  Future<Map<String, String>> _boxes() async {
     final p = await SharedPreferences.getInstance();
     await p.reload(); // the background task has its own copy
-    return (p.getStringList('trash_ids') ?? const []).toSet();
+    return {
+      for (final box in _boxNames)
+        for (final id in p.getStringList('${box}_ids') ?? const <String>[]) id: box,
+    };
   }
 
-  Future<void> _setTrashed(CloudFile f, bool on) async {
-    final ids = await _trashIds();
-    on ? ids.add('${f.messageIds.first}') : ids.remove('${f.messageIds.first}');
-    await (await SharedPreferences.getInstance()).setStringList('trash_ids', ids.toList());
+  /// Moves [f] to 'trash', 'archive' or 'hidden'; '' puts it back in the normal lists.
+  Future<void> moveTo(CloudFile f, String box) async {
+    final p = await SharedPreferences.getInstance();
+    await p.reload();
+    final id = '${f.messageIds.first}';
+    for (final name in _boxNames) {
+      final ids = (p.getStringList('${name}_ids') ?? const <String>[]).toSet();
+      final changed = name == box ? ids.add(id) : ids.remove(id);
+      if (changed) await p.setStringList('${name}_ids', ids.toList());
+    }
   }
 
   /// Moves [f] to Trash.
-  Future<void> deleteFile(CloudFile f) => _setTrashed(f, true);
-
-  Future<void> restoreFile(CloudFile f) => _setTrashed(f, false);
+  Future<void> deleteFile(CloudFile f) => moveTo(f, 'trash');
 
   Future<void> deleteForever(CloudFile f) async {
     await _req({'@type': 'deleteMessages', 'chat_id': chatId, 'message_ids': f.messageIds, 'revoke': true});
-    await _setTrashed(f, false);
+    await moveTo(f, '');
   }
 
   /// Deletes TDLib's local file cache. Returns freed bytes.
