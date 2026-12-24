@@ -68,10 +68,26 @@ Future<void> runBackgroundBackup() async {
   }
 }
 
+/// What the running (or last finished) backup is doing.
+class BackupStatus {
+  final int done, total, uploaded, failed;
+  final bool running, paused, cancelled;
+  final String current;
+  final String? error; // the latest reason a file failed
+  const BackupStatus({this.done = 0, this.total = 0, this.uploaded = 0, this.failed = 0,
+      this.running = false, this.paused = false, this.cancelled = false, this.current = '', this.error});
+}
+
 class BackupService {
   final TelegramCloud cloud;
   BackupService(this.cloud);
-  static bool _running = false;
+  static bool _running = false, _pause = false, _cancel = false;
+
+  /// Kept here, not in a screen, so progress survives leaving Settings.
+  static final status = ValueNotifier<BackupStatus>(const BackupStatus());
+
+  static void togglePause() => _pause = !_pause;
+  static void cancel() => _cancel = true;
 
   Future<List<AssetPathEntity>> albums() => PhotoManager.getAssetPathList(type: RequestType.common);
 
@@ -89,9 +105,18 @@ class BackupService {
   }
 
   /// Uploads items from enabled albums that were not backed up yet. Returns the upload count.
-  Future<int> run({int? limit, void Function(int done, int total)? onProgress}) async {
+  Future<int> run({int? limit}) async {
     if (_running) return 0;
     _running = true;
+    _pause = false;
+    _cancel = false;
+    var i = 0, total = 0, uploaded = 0, failed = 0, inRow = 0;
+    var current = '';
+    String? error;
+    void report({bool running = true}) => status.value = BackupStatus(
+        done: i, total: total, uploaded: uploaded, failed: failed, running: running,
+        paused: running && _pause, cancelled: _cancel, current: current, error: error);
+    report();
     try {
       final p = await SharedPreferences.getInstance();
       await p.reload();
@@ -105,6 +130,7 @@ class BackupService {
       for (final a in await albums()) {
         if (!on.contains(a.id)) continue;
         for (var page = 0;; page++) {
+          if (_cancel) break outer;
           final batch = await a.getAssetListPaged(page: page, size: 200);
           if (batch.isEmpty) break;
           for (final e in batch) {
@@ -115,26 +141,39 @@ class BackupService {
       }
 
       final list = todo.values.toList();
-      var uploaded = 0;
-      for (var i = 0; i < list.length; i++) {
-        final a = list[i];
+      total = list.length;
+      for (final a in list) {
+        while (_pause && !_cancel) {
+          report();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        if (_cancel) break;
+        current = a.title ?? 'file';
+        report();
         try {
           final f = await a.originFile;
-          if (f != null) {
-            await cloud.upload(f, folder, name: a.title ?? f.uri.pathSegments.last);
-            done.add(a.id);
-            await p.setStringList(_kDone, done.toList());
-            uploaded++;
-          }
-        } on TdException catch (e) {
+          if (f == null) throw StateError('The file could not be read from the phone');
+          await cloud.upload(f, folder, name: a.title ?? f.uri.pathSegments.last);
+          done.add(a.id);
+          await p.setStringList(_kDone, done.toList());
+          uploaded++;
+          inRow = 0;
+        } catch (e) {
           debugPrint('Backup skipped ${a.id}: $e');
+          failed++;
+          inRow++;
+          error = '$current: $e';
         }
-        onProgress?.call(i + 1, list.length);
+        i++;
+        report();
+        if (inRow >= 5) break; // something is wrong for every file, so stop
       }
       await PhotoManager.clearFileCache();
       return uploaded;
     } finally {
       _running = false;
+      current = '';
+      report(running: false);
     }
   }
 }
