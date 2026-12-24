@@ -16,6 +16,7 @@ import 'ui/common.dart';
 import 'ui/faces_screen.dart';
 import 'ui/favorites.dart';
 import 'ui/gallery_screen.dart';
+import 'ui/offline.dart';
 
 final cloud = TelegramCloud();
 const _secure = FlutterSecureStorage();
@@ -347,7 +348,10 @@ class _LoginScreenState extends State<LoginScreen> {
         body = Text('Unsupported login step: $state\nFinish it in the official Telegram app, then restart AuraCloud.');
     }
     return Scaffold(
-      appBar: AppBar(title: const Text('Connect Telegram')),
+      appBar: AppBar(title: const Text('Connect Telegram'), actions: [
+        // Reachable while connecting, so saved files open without internet.
+        IconButton(icon: const Icon(Icons.offline_pin), tooltip: 'Offline files', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
+      ]),
       body: Padding(padding: const EdgeInsets.all(24), child: body),
     );
   }
@@ -585,7 +589,7 @@ Future<void> openCloudFile(BuildContext context, CloudFile f) async {
   );
   File? file;
   try {
-    file = await cloud.download(f);
+    file = await offlineFile(f) ?? await cloud.download(f);
   } catch (e) {
     toast('Download failed: $e');
   }
@@ -726,6 +730,7 @@ class _FolderViewState extends State<FolderView> {
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(leading: const Icon(Icons.star), title: const Text('Add / remove favorite'), onTap: () => Navigator.pop(ctx, 'favorite')),
+          ListTile(leading: const Icon(Icons.download_for_offline), title: const Text('Save for offline'), onTap: () => Navigator.pop(ctx, 'offline')),
           ListTile(leading: const Icon(Icons.share), title: const Text('Share'), onTap: () => Navigator.pop(ctx, 'share')),
           ListTile(leading: const Icon(Icons.delete), title: const Text('Delete'), onTap: () => Navigator.pop(ctx, 'delete')),
         ]),
@@ -733,6 +738,8 @@ class _FolderViewState extends State<FolderView> {
     );
     if (!mounted) return;
     if (action == 'favorite') toast(await toggleFavorite(f) ? 'Added to favorites' : 'Removed from favorites');
+    if (!mounted) return;
+    if (action == 'offline') await makeOffline(f);
     if (!mounted) return;
     if (action == 'share') await shareCloudFile(context, f);
     if (action == 'delete') await _delete(f);
@@ -742,11 +749,11 @@ class _FolderViewState extends State<FolderView> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete file?'),
-        content: Text('${f.name} will be removed from Telegram.'),
+        title: const Text('Move to Trash?'),
+        content: Text('You can restore ${f.name} from Settings → Trash.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Move to Trash')),
         ],
       ),
     );
@@ -1041,7 +1048,90 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           const Divider(),
+          ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
+          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Trash'), subtitle: const Text('Restore or permanently delete files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TrashScreen()))),
           ListTile(leading: const Icon(Icons.cleaning_services), title: const Text('Clear cache'), subtitle: const Text('Temporary files and Telegram download cache'), onTap: _clearCache),
         ]),
       );
+}
+
+// ============================ Trash ============================
+class TrashScreen extends StatefulWidget {
+  const TrashScreen({super.key});
+  @override
+  State<TrashScreen> createState() => _TrashScreenState();
+}
+
+class _TrashScreenState extends State<TrashScreen> {
+  List<CloudFile>? files;
+  String? error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      files = await cloud.listFiles(trashed: true);
+      error = null;
+    } catch (e) {
+      error = '$e';
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _restore(CloudFile f) async {
+    await cloud.restoreFile(f);
+    toast('Restored ${f.name}');
+    await _load();
+  }
+
+  Future<void> _deleteForever(CloudFile f) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete forever?'),
+        content: Text('${f.name} will be removed from Telegram. This cannot be undone.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete forever')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await cloud.deleteForever(f);
+    } catch (e) {
+      toast('Delete failed: $e');
+    }
+    if (mounted) await _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = files;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Trash')),
+      body: error != null
+          ? Padding(padding: const EdgeInsets.all(24), child: Text('Could not load Trash:\n$error'))
+          : list == null
+              ? const Center(child: CircularProgressIndicator())
+              : list.isEmpty
+                  ? const Center(child: Text('Trash is empty.'))
+                  : ListView(children: [
+                      for (final f in list)
+                        ListTile(
+                          leading: Icon(fileIcon(f.name)),
+                          title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(mb(f.size)),
+                          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                            IconButton(icon: const Icon(Icons.restore), tooltip: 'Restore', onPressed: () => _restore(f)),
+                            IconButton(icon: const Icon(Icons.delete_forever), tooltip: 'Delete forever', onPressed: () => _deleteForever(f)),
+                          ]),
+                        ),
+                    ]),
+    );
+  }
 }
