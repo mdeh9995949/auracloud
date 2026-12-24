@@ -77,11 +77,11 @@ class _GalleryScreenState extends State<GalleryScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Delete ${files.length} photo${files.length == 1 ? '' : 's'}?'),
-        content: const Text('They will be removed from Telegram. This cannot be undone.'),
+        title: Text('Move ${files.length} photo${files.length == 1 ? '' : 's'} to Trash?'),
+        content: const Text('You can restore them from Settings → Trash.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Move to Trash')),
         ],
       ),
     );
