@@ -122,24 +122,32 @@ class BackupService {
       await p.reload();
       final on = (p.getStringList(_kAlbums) ?? const []).toSet();
       if (on.isEmpty) return 0;
-      final folder = await cloud.ensureFolder(kBackupsFolder, colorIdx: 3);
       final done = (p.getStringList(_kDone) ?? const []).toSet();
 
+      // Each album gets a folder of its own name. "Recent" (all photos) is handled last, so
+      // only items that are in no other enabled album end up in "Backups".
+      final chosen = [for (final a in await albums()) if (on.contains(a.id)) a];
+      final ordered = [...chosen.where((a) => !a.isAll), ...chosen.where((a) => a.isAll)];
       final todo = <String, AssetEntity>{};
+      final folderName = <String, String>{}; // asset id -> cloud folder
       outer:
-      for (final a in await albums()) {
-        if (!on.contains(a.id)) continue;
+      for (final a in ordered) {
+        final target = a.isAll || a.name.trim().isEmpty ? kBackupsFolder : a.name.trim();
         for (var page = 0;; page++) {
           if (_cancel) break outer;
           final batch = await a.getAssetListPaged(page: page, size: 200);
           if (batch.isEmpty) break;
           for (final e in batch) {
-            if (!done.contains(e.id)) todo[e.id] = e;
+            if (!done.contains(e.id) && !todo.containsKey(e.id)) {
+              todo[e.id] = e;
+              folderName[e.id] = target;
+            }
             if (limit != null && todo.length >= limit) break outer;
           }
         }
       }
 
+      final folders = <String, CloudFolder>{};
       final list = todo.values.toList();
       total = list.length;
       for (final a in list) {
@@ -153,6 +161,8 @@ class BackupService {
         try {
           final f = await a.originFile;
           if (f == null) throw StateError('The file could not be read from the phone');
+          final target = folderName[a.id]!;
+          final folder = folders[target] ??= await cloud.ensureFolder(target, colorIdx: folders.length);
           await cloud.upload(f, folder, name: a.title ?? f.uri.pathSegments.last);
           done.add(a.id);
           await p.setStringList(_kDone, done.toList());
