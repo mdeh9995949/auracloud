@@ -16,6 +16,7 @@ dependencies:
   file_picker: ^8.1.2
   open_filex: ^4.5.0
   photo_manager: ^3.5.0
+  share_plus: ^10.1.4
   exif: ^3.3.0
   flutter_local_notifications: ^17.2.3
   workmanager: ^0.7.0
