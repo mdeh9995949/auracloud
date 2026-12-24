@@ -899,8 +899,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final backup = BackupService(cloud);
   List<AssetPathEntity> albums = [];
   Set<String> enabled = {};
-  bool denied = false, pin = false, backingUp = false;
-  double? progress;
+  bool denied = false, pin = false;
 
   @override
   void initState() {
@@ -927,19 +926,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _backupNow() async {
-    setState(() {
-      backingUp = true;
-      progress = null;
-    });
     try {
-      final n = await backup.run(onProgress: (d, t) {
-        if (mounted) setState(() => progress = t == 0 ? null : d / t);
-      });
-      toast('Backed up $n new file${n == 1 ? '' : 's'}');
+      await backup.run();
     } catch (e) {
       toast('Backup failed: $e');
     }
-    if (mounted) setState(() => backingUp = false);
+  }
+
+  Widget _backupPanel(BackupStatus s) {
+    final summary = s.total == 0
+        ? 'No new files'
+        : '${s.cancelled ? 'Cancelled' : 'Finished'}: ${s.uploaded} uploaded${s.failed == 0 ? '' : ', ${s.failed} failed'}';
+    if (!s.running) {
+      return ListTile(
+        leading: const Icon(Icons.backup),
+        title: const Text('Back up now'),
+        subtitle: s.done == 0 && s.total == 0 && s.error == null ? null : Text(s.error == null ? summary : '$summary\n${s.error}'),
+        onTap: enabled.isEmpty ? null : _backupNow,
+      );
+    }
+    return Card(
+      margin: const EdgeInsets.all(12),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(s.cancelled ? 'Cancelling…' : s.paused ? 'Paused' : 'Backing up…', style: Theme.of(context).textTheme.titleLarge),
+          Text(s.total == 0 ? 'Looking for new files…' : '${s.done} of ${s.total} files${s.failed == 0 ? '' : ' · ${s.failed} failed'}'),
+          if (s.current.isNotEmpty) Text(s.current, maxLines: 1, overflow: TextOverflow.ellipsis),
+          if (s.error != null) Text(s.error!, maxLines: 3, overflow: TextOverflow.ellipsis),
+          const SizedBox(height: 12),
+          LinearProgressIndicator(value: s.total == 0 ? null : s.done / s.total),
+          const SizedBox(height: 12),
+          Row(children: [
+            FilledButton(onPressed: s.cancelled ? null : BackupService.togglePause, child: Text(s.paused ? 'Resume' : 'Pause')),
+            const SizedBox(width: 12),
+            OutlinedButton(onPressed: s.cancelled ? null : BackupService.cancel, child: const Text('Cancel')),
+          ]),
+        ]),
+      ),
+    );
   }
 
   Future<void> _setPin() async {
@@ -996,12 +1021,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _load();
               },
             ),
-          ListTile(
-            leading: const Icon(Icons.backup),
-            title: const Text('Back up now'),
-            subtitle: backingUp ? LinearProgressIndicator(value: progress) : null,
-            onTap: backingUp || enabled.isEmpty ? null : _backupNow,
-          ),
+          ValueListenableBuilder(valueListenable: BackupService.status, builder: (_, s, __) => _backupPanel(s)),
           const Divider(),
           ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
           if (pin)
