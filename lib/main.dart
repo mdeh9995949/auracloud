@@ -434,6 +434,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ]),
         floatingActionButton: FloatingActionButton.extended(onPressed: _newFolder, icon: const Icon(Icons.create_new_folder), label: const Text('Folder')),
         body: Column(children: [
+          StatsCard(key: ObjectKey(folders)), // recounts whenever the folders reload
           if (memories > 0)
             Card(
               margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
@@ -490,6 +491,82 @@ IconData fileIcon(String name) {
   if (e == 'pdf') return Icons.picture_as_pdf;
   if (const {'zip', 'rar', '7z', 'tar', 'gz'}.contains(e)) return Icons.archive;
   return Icons.insert_drive_file;
+}
+
+// ---------------------------- Storage summary on the home screen ----------------------------
+const _kinds = <String, Set<String>>{
+  'Photos': _imageExt,
+  'Videos': {'mp4', 'mkv', 'mov', 'avi', 'webm', '3gp'},
+  'Audio': {'mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'opus'},
+  'Documents': {'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt'},
+  'Apps': {'apk'},
+  'Archives': {'zip', 'rar', '7z', 'tar', 'gz'},
+};
+
+class StatsCard extends StatefulWidget {
+  const StatsCard({super.key});
+  @override
+  State<StatsCard> createState() => _StatsCardState();
+}
+
+class _StatsCardState extends State<StatsCard> {
+  List<CloudFile>? files;
+  bool failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      files = null;
+      failed = false;
+    });
+    try {
+      final all = await cloud.listFiles();
+      if (mounted) setState(() => files = all);
+    } catch (_) {
+      if (mounted) setState(() => failed = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = files;
+    final count = <String, int>{}, size = <String, int>{};
+    var total = 0;
+    for (final f in all ?? <CloudFile>[]) {
+      final e = _ext(f.name);
+      var kind = 'Other';
+      for (final k in _kinds.entries) {
+        if (k.value.contains(e)) kind = k.key;
+      }
+      count[kind] = (count[kind] ?? 0) + 1;
+      size[kind] = (size[kind] ?? 0) + f.size;
+      total += f.size;
+    }
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      child: InkWell(
+        onTap: all != null || failed ? _load : null,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(failed ? 'Could not count files. Tap to retry.' : all == null ? 'Counting files…' : mb(total),
+                style: all == null ? null : Theme.of(context).textTheme.headlineMedium),
+            if (all != null) Text('${all.length} file${all.length == 1 ? '' : 's'}'),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 4, children: [
+              for (final k in [..._kinds.keys, 'Other'])
+                if (count[k] != null) Chip(label: Text('$k ${count[k]} · ${mb(size[k]!)}')),
+            ]),
+          ]),
+        ),
+      ),
+    );
+  }
 }
 
 /// Downloads a cloud file (joining parts) and opens it: in-app for images, otherwise with the
