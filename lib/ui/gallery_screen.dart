@@ -67,6 +67,19 @@ class _GalleryScreenState extends State<GalleryScreen> {
     }
   }
 
+  Future<void> _moveSelected(String box) async {
+    try {
+      for (final f in selected.values.toList()) {
+        await cloud.moveTo(f, box);
+      }
+      toast(box == 'archive' ? 'Archived' : 'Hidden');
+    } catch (e) {
+      toast('$e');
+    }
+    selected.clear();
+    await _load();
+  }
+
   Future<void> _deleteSelected() async {
     final files = selected.values.toList();
     final ok = await showDialog<bool>(
@@ -135,6 +148,14 @@ class _GalleryScreenState extends State<GalleryScreen> {
                   IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Save for offline', onPressed: busy == null ? _offlineSelected : null),
                   IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: busy == null ? _shareSelected : null),
                   IconButton(icon: const Icon(Icons.delete), tooltip: 'Delete', onPressed: busy == null ? _deleteSelected : null),
+                  PopupMenuButton<String>(
+                    enabled: busy == null,
+                    onSelected: _moveSelected,
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'archive', child: Text('Archive')),
+                      PopupMenuItem(value: 'hidden', child: Text('Hide')),
+                    ],
+                  ),
                 ],
               ),
         body: loading
