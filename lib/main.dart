@@ -659,6 +659,48 @@ Future<void> shareCloudFile(BuildContext context, CloudFile f) async {
   } catch (_) {} // only cache cleanup
 }
 
+/// Shares several files at once. [keep] lists cached paths that are still on screen.
+Future<bool> shareCloudFiles(List<CloudFile> files, void Function(String) onProgress, {Iterable<String> keep = const []}) async {
+  if (files.length > 30) {
+    toast('Select up to 30 files to share at once.');
+    return false;
+  }
+  try {
+    await cleanShared();
+    final root = '${(await _shareDir()).path}/${DateTime.now().millisecondsSinceEpoch}';
+    final copies = <XFile>[];
+    for (var i = 0; i < files.length; i++) {
+      onProgress('Preparing ${i + 1} of ${files.length}…');
+      final f = files[i];
+      final saved = await offlineFile(f);
+      final file = saved ?? await cloud.download(f);
+      final dir = await Directory('$root/$i').create(recursive: true);
+      copies.add(XFile((await file.copy('${dir.path}/${f.name.replaceAll('/', '_')}')).path));
+      if (saved == null && f.fileIds.length == 1 && !keep.contains(file.path)) {
+        try {
+          await cloud.td.call({'@type': 'deleteFile', 'file_id': f.fileIds.first});
+        } catch (_) {} // only cache cleanup
+      }
+    }
+    await Share.shareXFiles(copies);
+    return true;
+  } catch (e) {
+    toast('Share failed: $e');
+    return false;
+  }
+}
+
+/// Saves several files for offline use and reports how many worked.
+Future<void> makeAllOffline(List<CloudFile> files, void Function(String) onProgress) async {
+  var saved = 0;
+  for (var i = 0; i < files.length; i++) {
+    onProgress('Saving ${i + 1} of ${files.length}…');
+    await makeOffline(files[i]);
+    if (await offlineFile(files[i]) != null) saved++;
+  }
+  toast('Saved $saved of ${files.length} for offline');
+}
+
 class ImagePreview extends StatelessWidget {
   final File file;
   final String title;
@@ -724,55 +766,103 @@ class _FolderViewState extends State<FolderView> {
     if (mounted) _load();
   }
 
-  Future<void> _menu(CloudFile f) async {
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(leading: const Icon(Icons.star), title: const Text('Add / remove favorite'), onTap: () => Navigator.pop(ctx, 'favorite')),
-          ListTile(leading: const Icon(Icons.download_for_offline), title: const Text('Save for offline'), onTap: () => Navigator.pop(ctx, 'offline')),
-          ListTile(leading: const Icon(Icons.share), title: const Text('Share'), onTap: () => Navigator.pop(ctx, 'share')),
-          ListTile(leading: const Icon(Icons.delete), title: const Text('Delete'), onTap: () => Navigator.pop(ctx, 'delete')),
-        ]),
-      ),
-    );
-    if (!mounted) return;
-    if (action == 'favorite') toast(await toggleFavorite(f) ? 'Added to favorites' : 'Removed from favorites');
-    if (!mounted) return;
-    if (action == 'offline') await makeOffline(f);
-    if (!mounted) return;
-    if (action == 'share') await shareCloudFile(context, f);
-    if (action == 'delete') await _delete(f);
+  final selected = <int, CloudFile>{}; // by message id
+  String? busy;
+
+  void _toggle(CloudFile f) {
+    if (busy != null) return;
+    final id = f.messageIds.first;
+    setState(() => selected.containsKey(id) ? selected.remove(id) : selected[id] = f);
   }
 
-  Future<void> _delete(CloudFile f) async {
+  void _progress(String text) {
+    if (mounted) setState(() => busy = text);
+  }
+
+  /// Runs [job] on the selection, then leaves selection mode if it succeeded.
+  Future<void> _bulk(Future<bool> Function(List<CloudFile>) job) async {
+    _progress('Working…');
+    var ok = false;
+    try {
+      ok = await job(selected.values.toList());
+    } catch (e) {
+      toast('$e');
+    }
+    if (mounted) {
+      setState(() {
+        busy = null;
+        if (ok) selected.clear();
+      });
+    }
+  }
+
+  Future<bool> _favorite(List<CloudFile> list) async {
+    final ids = await favoriteIds();
+    for (final f in list) {
+      if (!ids.contains('${f.messageIds.first}')) await toggleFavorite(f);
+    }
+    toast('Added to favorites');
+    return true;
+  }
+
+  Future<bool> _offline(List<CloudFile> list) async {
+    await makeAllOffline(list, _progress);
+    return true;
+  }
+
+  Future<bool> _trash(List<CloudFile> list) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Move to Trash?'),
-        content: Text('You can restore ${f.name} from Settings → Trash.'),
+        title: Text('Move ${list.length} file${list.length == 1 ? '' : 's'} to Trash?'),
+        content: const Text('You can restore them from Settings → Trash.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Move to Trash')),
         ],
       ),
     );
-    if (ok != true) return;
-    try {
+    if (ok != true) return false;
+    for (final f in list) {
       await cloud.deleteFile(f);
-    } catch (e) {
-      toast('Delete failed: $e');
     }
-    if (mounted) _load();
+    if (mounted) await _load();
+    return true;
+  }
+
+  PreferredSizeWidget _selectionBar() {
+    final idle = busy == null;
+    return AppBar(
+      leading: IconButton(icon: const Icon(Icons.close), onPressed: idle ? () => setState(selected.clear) : null),
+      title: Text(busy ?? '${selected.length}'),
+      actions: [
+        IconButton(icon: const Icon(Icons.select_all), tooltip: 'Select all', onPressed: idle ? () => setState(() {
+              for (final f in files) {
+                selected[f.messageIds.first] = f;
+              }
+            }) : null),
+        IconButton(icon: const Icon(Icons.star), tooltip: 'Favorite', onPressed: idle ? () => _bulk(_favorite) : null),
+        IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Save for offline', onPressed: idle ? () => _bulk(_offline) : null),
+        IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: idle ? () => _bulk((l) => shareCloudFiles(l, _progress)) : null),
+        IconButton(icon: const Icon(Icons.delete), tooltip: 'Delete', onPressed: idle ? () => _bulk(_trash) : null),
+      ],
+    );
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(
+  Widget build(BuildContext context) => PopScope(
+        canPop: selected.isEmpty && busy == null,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && busy == null) setState(selected.clear);
+        },
+        child: Scaffold(
+        appBar: selected.isNotEmpty
+            ? _selectionBar()
+            : AppBar(
           title: Text(widget.folder.name),
           bottom: progress == null ? null : PreferredSize(preferredSize: const Size.fromHeight(4), child: LinearProgressIndicator(value: progress)),
         ),
-        floatingActionButton: FloatingActionButton(onPressed: progress == null ? _upload : null, child: const Icon(Icons.upload_file)),
+        floatingActionButton: selected.isNotEmpty ? null : FloatingActionButton(onPressed: progress == null ? _upload : null, child: const Icon(Icons.upload_file)),
         body: loading
             ? const Center(child: CircularProgressIndicator())
             : RefreshIndicator(
@@ -787,11 +877,14 @@ class _FolderViewState extends State<FolderView> {
                                 leading: Icon(fileIcon(f.name)),
                                 title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                                 subtitle: Text('${mb(f.size)}${f.fileIds.length > 1 ? ' · ${f.fileIds.length} parts' : ''}'),
-                                onTap: () => openCloudFile(context, f),
-                                onLongPress: () => _menu(f),
+                                selected: selected.containsKey(f.messageIds.first),
+                                trailing: selected.containsKey(f.messageIds.first) ? const Icon(Icons.check_circle) : null,
+                                onTap: () => selected.isEmpty ? openCloudFile(context, f) : _toggle(f),
+                                onLongPress: () => _toggle(f),
                               ),
                           ]),
               ),
+      ),
       );
 }
 
