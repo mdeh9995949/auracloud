@@ -14,6 +14,7 @@ import 'services/security_service.dart';
 import 'services/telegram_cloud.dart';
 import 'ui/common.dart';
 import 'ui/faces_screen.dart';
+import 'ui/favorites.dart';
 import 'ui/gallery_screen.dart';
 
 final cloud = TelegramCloud();
@@ -428,6 +429,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('AuraCloud'), actions: [
           IconButton(icon: const Icon(Icons.photo_library), tooltip: 'Gallery', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const GalleryScreen()))),
+          IconButton(icon: const Icon(Icons.star), tooltip: 'Favorites', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FavoritesScreen()))),
           IconButton(icon: const Icon(Icons.search), onPressed: () => showSearch(context: context, delegate: CloudSearch(folders))),
           IconButton(icon: const Icon(Icons.face), tooltip: 'People', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => FacesScreen(cloud: cloud)))),
           IconButton(icon: const Icon(Icons.settings), onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()))),
@@ -591,7 +593,7 @@ Future<void> openCloudFile(BuildContext context, CloudFile f) async {
   final opened = file;
   if (opened == null || !context.mounted) return;
   if (_imageExt.contains(_ext(f.name))) {
-    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(opened, f.name)));
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(opened, f.name, cloudFile: f)));
     return;
   }
   final r = await OpenFilex.open(opened.path);
@@ -656,11 +658,13 @@ Future<void> shareCloudFile(BuildContext context, CloudFile f) async {
 class ImagePreview extends StatelessWidget {
   final File file;
   final String title;
-  const ImagePreview(this.file, this.title, {super.key});
+  final CloudFile? cloudFile; // null for previews that are not a listed cloud file
+  const ImagePreview(this.file, this.title, {this.cloudFile, super.key});
   @override
   Widget build(BuildContext context) => Scaffold(
         backgroundColor: Colors.black,
         appBar: AppBar(title: Text(title, overflow: TextOverflow.ellipsis), actions: [
+          if (cloudFile != null) FavoriteButton(cloudFile!),
           IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: () => shareLocalFile(file, title)),
           IconButton(icon: const Icon(Icons.open_in_new), tooltip: 'Open with…', onPressed: () => OpenFilex.open(file.path)),
         ]),
@@ -721,11 +725,14 @@ class _FolderViewState extends State<FolderView> {
       context: context,
       builder: (ctx) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(leading: const Icon(Icons.star), title: const Text('Add / remove favorite'), onTap: () => Navigator.pop(ctx, 'favorite')),
           ListTile(leading: const Icon(Icons.share), title: const Text('Share'), onTap: () => Navigator.pop(ctx, 'share')),
           ListTile(leading: const Icon(Icons.delete), title: const Text('Delete'), onTap: () => Navigator.pop(ctx, 'delete')),
         ]),
       ),
     );
+    if (!mounted) return;
+    if (action == 'favorite') toast(await toggleFavorite(f) ? 'Added to favorites' : 'Removed from favorites');
     if (!mounted) return;
     if (action == 'share') await shareCloudFile(context, f);
     if (action == 'delete') await _delete(f);
