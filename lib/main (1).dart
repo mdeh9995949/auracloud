@@ -1,0 +1,943 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:share_plus/share_plus.dart';
+import 'services/backup_service.dart';
+import 'services/memory_service.dart';
+import 'services/security_service.dart';
+import 'services/telegram_cloud.dart';
+import 'ui/common.dart';
+import 'ui/faces_screen.dart';
+import 'ui/gallery_screen.dart';
+
+final cloud = TelegramCloud();
+const _secure = FlutterSecureStorage();
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const AuraApp());
+  cleanShared().ignore();
+}
+
+class AuraApp extends StatefulWidget {
+  const AuraApp({super.key});
+  @override
+  State<AuraApp> createState() => _AuraAppState();
+}
+
+class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
+  DateTime? _pausedAt;
+  Timer? _releaseTimer;
+  bool _lockShown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// After 2 minutes in the background the app hands TDLib back, so the WorkManager job can use it.
+  /// Any later Telegram call re-opens TDLib automatically (TelegramCloud.ensureOpen).
+  void _scheduleRelease() {
+    _releaseTimer?.cancel();
+    _releaseTimer = Timer(const Duration(minutes: 2), () async {
+      if (!cloud.isReady) return;
+      if (cloud.busy) return _scheduleRelease();
+      await cloud.close();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) async {
+    if (s == AppLifecycleState.paused) {
+      _pausedAt = DateTime.now();
+      _scheduleRelease();
+    } else if (s == AppLifecycleState.resumed) {
+      _releaseTimer?.cancel();
+      final at = _pausedAt;
+      _pausedAt = null;
+      if (cloud.wasReady && !cloud.isOpen) unawaited(cloud.ensureOpen().catchError((_) {}));
+      if (at != null && DateTime.now().difference(at) > const Duration(seconds: 60) && await hasPin()) {
+        _showLock();
+      }
+    }
+  }
+
+  Future<void> _showLock() async {
+    if (_lockShown) return;
+    _lockShown = true;
+    await navKey.currentState?.push(MaterialPageRoute(fullscreenDialog: true, builder: (_) => const PinScreen()));
+    _lockShown = false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const seed = Color(0xFF6C5CE7);
+    return MaterialApp(
+      title: 'AuraCloud',
+      navigatorKey: navKey,
+      scaffoldMessengerKey: messengerKey,
+      theme: ThemeData(useMaterial3: true, colorSchemeSeed: seed),
+      darkTheme: ThemeData(useMaterial3: true, colorSchemeSeed: seed, brightness: Brightness.dark),
+      home: const BootScreen(),
+    );
+  }
+}
+
+// ============================ 1) App lock ============================
+class BootScreen extends StatefulWidget {
+  const BootScreen({super.key});
+  @override
+  State<BootScreen> createState() => _BootScreenState();
+}
+
+class _BootScreenState extends State<BootScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _go());
+  }
+
+  Future<void> _go() async {
+    final locked = await hasPin();
+    if (!mounted) return;
+    if (locked) {
+      await Navigator.of(context).push(MaterialPageRoute(fullscreenDialog: true, builder: (_) => const PinScreen()));
+      if (!mounted) return;
+    }
+    Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LoginScreen()));
+  }
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(body: Center(child: CircularProgressIndicator()));
+}
+
+class PinScreen extends StatefulWidget {
+  const PinScreen({super.key});
+  @override
+  State<PinScreen> createState() => _PinScreenState();
+}
+
+class _PinScreenState extends State<PinScreen> {
+  final _ctl = TextEditingController();
+  String? _error;
+  bool _bio = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initBio();
+  }
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _initBio() async {
+    final ok = await biometricAvailable();
+    if (!mounted) return;
+    setState(() => _bio = ok);
+    if (ok) await _tryBio();
+  }
+
+  Future<void> _tryBio() async {
+    if (await biometricUnlock() && mounted) Navigator.of(context).pop(true);
+  }
+
+  Future<void> _submit() async {
+    final r = await verifyPin(_ctl.text);
+    if (!mounted) return;
+    if (r == PinResult.ok) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    final secs = r == PinResult.locked ? await lockRemainingSeconds() : 0;
+    if (!mounted) return;
+    setState(() {
+      _error = r == PinResult.locked ? 'Too many attempts. Try again in ${secs}s.' : 'Wrong PIN';
+      _ctl.clear();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+        canPop: false,
+        child: Scaffold(
+          body: SafeArea(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.lock_outline, size: 56),
+                  const SizedBox(height: 8),
+                  Text('AuraCloud', style: Theme.of(context).textTheme.headlineSmall),
+                  const SizedBox(height: 24),
+                  TextField(
+                    controller: _ctl,
+                    obscureText: true,
+                    keyboardType: TextInputType.number,
+                    textAlign: TextAlign.center,
+                    onSubmitted: (_) => _submit(),
+                    decoration: InputDecoration(labelText: 'PIN', errorText: _error),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton(onPressed: _submit, child: const Text('Unlock')),
+                  if (_bio) TextButton.icon(onPressed: _tryBio, icon: const Icon(Icons.fingerprint), label: const Text('Use fingerprint')),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+// ============================ 2) Telegram credentials + login ============================
+class LoginScreen extends StatefulWidget {
+  const LoginScreen({super.key});
+  @override
+  State<LoginScreen> createState() => _LoginScreenState();
+}
+
+class _LoginScreenState extends State<LoginScreen> {
+  // Get api_id / api_hash at https://my.telegram.org -> "API development tools".
+  final apiId = TextEditingController(), apiHash = TextEditingController();
+  final phone = TextEditingController(), code = TextEditingController(), pw = TextEditingController();
+  String state = 'init';
+  bool busy = false, _entering = false;
+  StreamSubscription<String>? _sub, _errSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _autoStart();
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _errSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _autoStart() async {
+    final id = int.tryParse(await _secure.read(key: 'api_id') ?? '');
+    final hash = await _secure.read(key: 'api_hash');
+    if (!mounted) return;
+    if (id != null && hash != null && hash.isNotEmpty) {
+      await _start(id, hash);
+    } else {
+      setState(() => state = 'setup');
+    }
+  }
+
+  Future<void> _start(int id, String hash) async {
+    setState(() {
+      busy = true;
+      state = 'init';
+    });
+    try {
+      await _secure.write(key: 'api_id', value: '$id');
+      await _secure.write(key: 'api_hash', value: hash);
+      _sub ??= cloud.authState.stream.listen(_onState);
+      _errSub ??= cloud.authErrors.stream.listen(toast);
+      await cloud.init(apiId: id, apiHash: hash);
+      await _onState(cloud.state);
+    } catch (e) {
+      toast('$e');
+      if (mounted) setState(() => state = 'setup');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _onState(String s) async {
+    if (!mounted) return;
+    if (s == kAuthReady) {
+      if (_entering) return;
+      _entering = true;
+      try {
+        await cloud.ensureStorage(); // creates the group + "Backups" folder when missing
+        await schedule();
+        await requestNotificationPermission();
+        if (!mounted) return;
+        Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const HomeScreen()));
+      } catch (e) {
+        _entering = false;
+        toast('Setup failed: $e');
+      }
+      return;
+    }
+    if (s == 'authorizationStateClosed' || s == 'authorizationStateClosing') return;
+    setState(() => state = s);
+  }
+
+  Future<void> _run(Future<void> Function() f) async {
+    setState(() => busy = true);
+    try {
+      await f();
+    } on TdException catch (e) {
+      toast(e.message);
+    } catch (e) {
+      toast('$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _resetCredentials() async {
+    await cloud.close();
+    await _secure.delete(key: 'api_id');
+    await _secure.delete(key: 'api_hash');
+    if (mounted) setState(() => state = 'setup');
+  }
+
+  Widget _step(TextEditingController t, String label, Future<void> Function() go, {bool obscure = false, TextInputType? type}) => Column(children: [
+        TextField(controller: t, obscureText: obscure, keyboardType: type, autofocus: true, decoration: InputDecoration(labelText: label)),
+        const SizedBox(height: 16),
+        FilledButton(onPressed: busy ? null : () => _run(go), child: const Text('Next')),
+        TextButton(onPressed: busy ? null : _resetCredentials, child: const Text('Change API credentials')),
+      ]);
+
+  @override
+  Widget build(BuildContext context) {
+    Widget body;
+    switch (state) {
+      case 'setup':
+        body = Column(children: [
+          const Text('Enter the API credentials from my.telegram.org.'),
+          TextField(controller: apiId, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'api_id')),
+          TextField(controller: apiHash, decoration: const InputDecoration(labelText: 'api_hash')),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: busy
+                ? null
+                : () {
+                    final id = int.tryParse(apiId.text.trim());
+                    if (id == null || apiHash.text.trim().isEmpty) return toast('Enter a numeric api_id and an api_hash');
+                    _start(id, apiHash.text.trim());
+                  },
+            child: const Text('Connect'),
+          ),
+        ]);
+      case 'authorizationStateWaitPhoneNumber':
+        body = _step(phone, 'Phone number (+960…)', () => cloud.sendPhone(phone.text.trim()), type: TextInputType.phone);
+      case 'authorizationStateWaitCode':
+        body = _step(code, 'Login code', () => cloud.sendCode(code.text.trim()), type: TextInputType.number);
+      case 'authorizationStateWaitPassword':
+        body = _step(pw, '2FA password', () => cloud.sendPassword(pw.text), obscure: true);
+      case 'init':
+      case 'authorizationStateWaitTdlibParameters':
+        body = const Center(child: CircularProgressIndicator());
+      default:
+        body = Text('Unsupported login step: $state\nFinish it in the official Telegram app, then restart AuraCloud.');
+    }
+    return Scaffold(
+      appBar: AppBar(title: const Text('Connect Telegram')),
+      body: Padding(padding: const EdgeInsets.all(24), child: body),
+    );
+  }
+}
+
+// ============================ 3) Home ============================
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  List<CloudFolder> folders = [];
+  bool loading = true;
+  String? error;
+  int memories = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _loadMemories();
+  }
+
+  Future<void> _load() async {
+    try {
+      folders = await cloud.listFolders();
+      error = null;
+    } catch (e) {
+      error = '$e';
+    }
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _loadMemories() async {
+    try {
+      final m = await findMemories();
+      if (mounted) setState(() => memories = m.length);
+    } catch (_) {}
+  }
+
+  Future<void> _newFolder() async {
+    final name = TextEditingController();
+    var color = 0;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => AlertDialog(
+          title: const Text('New folder'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(controller: name, autofocus: true, decoration: const InputDecoration(labelText: 'Name')),
+            const SizedBox(height: 16),
+            Wrap(spacing: 10, children: [
+              for (var i = 0; i < kLabelColors.length; i++)
+                InkWell(
+                  onTap: () => set(() => color = i),
+                  child: CircleAvatar(radius: 16, backgroundColor: labelColor(kLabelColors[i]), child: color == i ? const Icon(Icons.check, size: 18, color: Colors.black87) : null),
+                ),
+            ]),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Create')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || name.text.trim().isEmpty || !mounted) return;
+    try {
+      await cloud.createFolder(name.text.trim(), color);
+    } catch (e) {
+      toast('Could not create folder: $e');
+    }
+    if (mounted) _load();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('AuraCloud'), actions: [
+          IconButton(icon: const Icon(Icons.photo_library), tooltip: 'Gallery', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const GalleryScreen()))),
+          IconButton(icon: const Icon(Icons.search), onPressed: () => showSearch(context: context, delegate: CloudSearch(folders))),
+          IconButton(icon: const Icon(Icons.face), tooltip: 'People', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => FacesScreen(cloud: cloud)))),
+          IconButton(icon: const Icon(Icons.settings), onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()))),
+        ]),
+        floatingActionButton: FloatingActionButton.extended(onPressed: _newFolder, icon: const Icon(Icons.create_new_folder), label: const Text('Folder')),
+        body: Column(children: [
+          if (memories > 0)
+            Card(
+              margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+              child: ListTile(
+                leading: const Icon(Icons.auto_awesome),
+                title: const Text('On this day'),
+                subtitle: Text('$memories photo${memories == 1 ? '' : 's'} from past years'),
+                onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MemoriesScreen())),
+              ),
+            ),
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : RefreshIndicator(
+                    onRefresh: _load,
+                    child: error != null
+                        ? ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('Could not load folders:\n$error'))])
+                        : GridView.count(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            crossAxisCount: 2,
+                            padding: const EdgeInsets.all(12),
+                            mainAxisSpacing: 12,
+                            crossAxisSpacing: 12,
+                            children: [
+                              for (final f in folders)
+                                Card(
+                                  color: labelColor(f.color).withValues(alpha: .22),
+                                  child: InkWell(
+                                    onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => FolderView(f))),
+                                    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                                      Icon(Icons.folder, size: 56, color: labelColor(f.color)),
+                                      Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    ]),
+                                  ),
+                                ),
+                            ],
+                          ),
+                  ),
+          ),
+        ]),
+      );
+}
+
+// ============================ Folder + file open/preview ============================
+const _imageExt = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'};
+String _ext(String n) => n.contains('.') ? n.split('.').last.toLowerCase() : '';
+
+IconData fileIcon(String name) {
+  final e = _ext(name);
+  if (_imageExt.contains(e)) return Icons.image;
+  if (const {'mp4', 'mkv', 'mov', 'avi', 'webm'}.contains(e)) return Icons.movie;
+  if (const {'mp3', 'wav', 'flac', 'm4a', 'ogg'}.contains(e)) return Icons.audiotrack;
+  if (e == 'apk') return Icons.android;
+  if (e == 'pdf') return Icons.picture_as_pdf;
+  if (const {'zip', 'rar', '7z', 'tar', 'gz'}.contains(e)) return Icons.archive;
+  return Icons.insert_drive_file;
+}
+
+/// Downloads a cloud file (joining parts) and opens it: in-app for images, otherwise with the
+/// system app (video, PDF, APK installer, ...).
+Future<void> openCloudFile(BuildContext context, CloudFile f) async {
+  final nav = Navigator.of(context, rootNavigator: true);
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(content: Row(children: [const CircularProgressIndicator(), const SizedBox(width: 20), Expanded(child: Text('Downloading ${f.name}…'))])),
+    ),
+  );
+  File? file;
+  try {
+    file = await cloud.download(f);
+  } catch (e) {
+    toast('Download failed: $e');
+  }
+  nav.pop(); // close the progress dialog
+  final opened = file;
+  if (opened == null || !context.mounted) return;
+  if (_imageExt.contains(_ext(f.name))) {
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(opened, f.name)));
+    return;
+  }
+  final r = await OpenFilex.open(opened.path);
+  if (r.type != ResultType.done) toast('Cannot open ${f.name}: ${r.message}');
+}
+
+// ---------------------------- Share to other apps ----------------------------
+Future<Directory> _shareDir() async => Directory('${(await getTemporaryDirectory()).path}/aura_share');
+
+/// Removes temporary share copies older than an hour (the receiving app is done with them).
+Future<void> cleanShared() async {
+  final dir = await _shareDir();
+  if (!await dir.exists()) return;
+  final limit = DateTime.now().subtract(const Duration(hours: 1));
+  await for (final e in dir.list()) {
+    if ((await e.stat()).changed.isBefore(limit)) await e.delete(recursive: true);
+  }
+}
+
+/// Copies [file] under its real name and opens the system share sheet.
+Future<void> shareLocalFile(File file, String name) async {
+  try {
+    await cleanShared();
+    final dir = Directory('${(await _shareDir()).path}/${DateTime.now().millisecondsSinceEpoch}');
+    await dir.create(recursive: true);
+    final copy = await file.copy('${dir.path}/${name.replaceAll('/', '_')}');
+    await Share.shareXFiles([XFile(copy.path)]);
+  } catch (e) {
+    toast('Share failed: $e');
+  }
+}
+
+/// Downloads [f] temporarily, shares it, and drops the downloaded copy from the app cache.
+Future<void> shareCloudFile(BuildContext context, CloudFile f) async {
+  final nav = Navigator.of(context, rootNavigator: true);
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(content: Row(children: [const CircularProgressIndicator(), const SizedBox(width: 20), Expanded(child: Text('Preparing ${f.name}…'))])),
+    ),
+  );
+  File? file;
+  try {
+    file = await cloud.download(f);
+  } catch (e) {
+    toast('Download failed: $e');
+  }
+  nav.pop();
+  if (file == null) return;
+  await shareLocalFile(file, f.name);
+  try {
+    if (f.fileIds.length == 1) {
+      await cloud.td.call({'@type': 'deleteFile', 'file_id': f.fileIds.first});
+    } else {
+      await file.delete();
+    }
+  } catch (_) {} // only cache cleanup
+}
+
+class ImagePreview extends StatelessWidget {
+  final File file;
+  final String title;
+  const ImagePreview(this.file, this.title, {super.key});
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(title: Text(title, overflow: TextOverflow.ellipsis), actions: [
+          IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: () => shareLocalFile(file, title)),
+          IconButton(icon: const Icon(Icons.open_in_new), tooltip: 'Open with…', onPressed: () => OpenFilex.open(file.path)),
+        ]),
+        body: InteractiveViewer(maxScale: 6, child: Center(child: Image.file(file))),
+      );
+}
+
+class FolderView extends StatefulWidget {
+  final CloudFolder folder;
+  const FolderView(this.folder, {super.key});
+  @override
+  State<FolderView> createState() => _FolderViewState();
+}
+
+class _FolderViewState extends State<FolderView> {
+  List<CloudFile> files = [];
+  bool loading = true;
+  String? error;
+  double? progress;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      files = await cloud.listFiles(folder: widget.folder);
+      error = null;
+    } catch (e) {
+      error = '$e';
+    }
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _upload() async {
+    final r = await FilePicker.platform.pickFiles(allowMultiple: true);
+    if (r == null || !mounted) return;
+    final paths = r.paths.whereType<String>().toList();
+    setState(() => progress = 0);
+    try {
+      for (var i = 0; i < paths.length; i++) {
+        await cloud.upload(File(paths[i]), widget.folder, onProgress: (p) {
+          if (mounted) setState(() => progress = (i + p) / paths.length);
+        });
+      }
+      toast('Uploaded ${paths.length} file${paths.length == 1 ? '' : 's'}');
+    } catch (e) {
+      toast('Upload failed: $e');
+    }
+    if (mounted) setState(() => progress = null);
+    if (mounted) _load();
+  }
+
+  Future<void> _menu(CloudFile f) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(leading: const Icon(Icons.share), title: const Text('Share'), onTap: () => Navigator.pop(ctx, 'share')),
+          ListTile(leading: const Icon(Icons.delete), title: const Text('Delete'), onTap: () => Navigator.pop(ctx, 'delete')),
+        ]),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'share') await shareCloudFile(context, f);
+    if (action == 'delete') await _delete(f);
+  }
+
+  Future<void> _delete(CloudFile f) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete file?'),
+        content: Text('${f.name} will be removed from Telegram.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await cloud.deleteFile(f);
+    } catch (e) {
+      toast('Delete failed: $e');
+    }
+    if (mounted) _load();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: Text(widget.folder.name),
+          bottom: progress == null ? null : PreferredSize(preferredSize: const Size.fromHeight(4), child: LinearProgressIndicator(value: progress)),
+        ),
+        floatingActionButton: FloatingActionButton(onPressed: progress == null ? _upload : null, child: const Icon(Icons.upload_file)),
+        body: loading
+            ? const Center(child: CircularProgressIndicator())
+            : RefreshIndicator(
+                onRefresh: _load,
+                child: error != null
+                    ? ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('Could not load files:\n$error'))])
+                    : files.isEmpty
+                        ? ListView(children: const [Padding(padding: EdgeInsets.all(48), child: Center(child: Text('Empty folder. Tap upload to add files.')))])
+                        : ListView(children: [
+                            for (final f in files)
+                              ListTile(
+                                leading: Icon(fileIcon(f.name)),
+                                title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                subtitle: Text('${mb(f.size)}${f.fileIds.length > 1 ? ' · ${f.fileIds.length} parts' : ''}'),
+                                onTap: () => openCloudFile(context, f),
+                                onLongPress: () => _menu(f),
+                              ),
+                          ]),
+              ),
+      );
+}
+
+class CloudSearch extends SearchDelegate<void> {
+  final Map<int, String> names;
+  String? _lastQuery;
+  Future<List<CloudFile>>? _future;
+
+  CloudSearch(List<CloudFolder> folders)
+      : names = {for (final f in folders) f.threadId: f.name},
+        super(searchFieldLabel: 'Search all folders');
+
+  @override
+  List<Widget> buildActions(BuildContext c) => [IconButton(icon: const Icon(Icons.clear), onPressed: () => query = '')];
+  @override
+  Widget buildLeading(BuildContext c) => BackButton(onPressed: () => close(c, null));
+  @override
+  Widget buildSuggestions(BuildContext c) => const Center(child: Text('Type a file name and press search'));
+
+  @override
+  Widget buildResults(BuildContext c) {
+    if (query.trim().isEmpty) return buildSuggestions(c);
+    if (_lastQuery != query) {
+      _lastQuery = query;
+      _future = cloud.listFiles(query: query);
+    }
+    return FutureBuilder<List<CloudFile>>(
+      future: _future,
+      builder: (ctx, s) {
+        if (s.hasError) return Center(child: Text('${s.error}'));
+        if (!s.hasData) return const Center(child: CircularProgressIndicator());
+        if (s.data!.isEmpty) return const Center(child: Text('No files found'));
+        return ListView(children: [
+          for (final f in s.data!)
+            ListTile(
+              leading: Icon(fileIcon(f.name)),
+              title: Text(f.name),
+              subtitle: Text('${names[f.threadId] ?? 'Folder'} · ${mb(f.size)}'),
+              onTap: () => openCloudFile(ctx, f),
+            ),
+        ]);
+      },
+    );
+  }
+}
+
+// ============================ Memories ============================
+class AssetThumb extends StatefulWidget {
+  final AssetEntity asset;
+  const AssetThumb(this.asset, {super.key});
+  @override
+  State<AssetThumb> createState() => _AssetThumbState();
+}
+
+class _AssetThumbState extends State<AssetThumb> {
+  late final Future<Uint8List?> _f = widget.asset.thumbnailDataWithSize(ThumbnailSize.square(300));
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Uint8List?>(
+        future: _f,
+        builder: (_, s) => s.data == null ? const ColoredBox(color: Colors.black12) : Image.memory(s.data!, fit: BoxFit.cover, gaplessPlayback: true),
+      );
+}
+
+class MemoriesScreen extends StatefulWidget {
+  const MemoriesScreen({super.key});
+  @override
+  State<MemoriesScreen> createState() => _MemoriesScreenState();
+}
+
+class _MemoriesScreenState extends State<MemoriesScreen> {
+  late final Future<List<Memory>> _f = findMemories();
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('On this day')),
+        body: FutureBuilder<List<Memory>>(
+          future: _f,
+          builder: (ctx, s) {
+            if (!s.hasData) return const Center(child: CircularProgressIndicator());
+            final now = DateTime.now().year;
+            return GridView.builder(
+              padding: const EdgeInsets.all(8),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 6, crossAxisSpacing: 6),
+              itemCount: s.data!.length,
+              itemBuilder: (_, i) {
+                final m = s.data![i];
+                return InkWell(
+                  onTap: () async {
+                    final f = await m.asset.originFile;
+                    if (f != null && ctx.mounted) Navigator.of(ctx).push(MaterialPageRoute(builder: (_) => ImagePreview(f, '${m.taken.year}')));
+                  },
+                  child: Stack(fit: StackFit.expand, children: [
+                    AssetThumb(m.asset),
+                    Positioned(
+                      left: 4,
+                      bottom: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(8)),
+                        child: Text('${now - m.taken.year}y ago', style: const TextStyle(color: Colors.white, fontSize: 12)),
+                      ),
+                    ),
+                  ]),
+                );
+              },
+            );
+          },
+        ),
+      );
+}
+
+// ============================ Settings ============================
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  final backup = BackupService(cloud);
+  List<AssetPathEntity> albums = [];
+  Set<String> enabled = {};
+  bool denied = false, pin = false, backingUp = false;
+  double? progress;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final perm = await PhotoManager.requestPermissionExtend();
+    final hp = await hasPin();
+    List<AssetPathEntity> a = [];
+    Set<String> en = {};
+    if (perm.hasAccess) {
+      a = await backup.albums();
+      en = await backup.enabled();
+    }
+    if (!mounted) return;
+    setState(() {
+      denied = !perm.hasAccess;
+      albums = a;
+      enabled = en;
+      pin = hp;
+    });
+  }
+
+  Future<void> _backupNow() async {
+    setState(() {
+      backingUp = true;
+      progress = null;
+    });
+    try {
+      final n = await backup.run(onProgress: (d, t) {
+        if (mounted) setState(() => progress = t == 0 ? null : d / t);
+      });
+      toast('Backed up $n new file${n == 1 ? '' : 's'}');
+    } catch (e) {
+      toast('Backup failed: $e');
+    }
+    if (mounted) setState(() => backingUp = false);
+  }
+
+  Future<void> _setPin() async {
+    final a = TextEditingController(), b = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(pin ? 'Change PIN' : 'Set PIN'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: a, obscureText: true, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'New PIN (4–12 digits)')),
+          TextField(controller: b, obscureText: true, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Repeat PIN')),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (!RegExp(r'^\d{4,12}$').hasMatch(a.text) || a.text != b.text) {
+      toast('PINs must match and be 4–12 digits');
+      return;
+    }
+    await setPin(a.text);
+    toast('PIN saved');
+    _load();
+  }
+
+  Future<void> _clearCache() async {
+    try {
+      toast('Freed ${mb(await clearCache(cloud))}');
+    } catch (e) {
+      toast('$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Settings')),
+        body: ListView(children: [
+          const ListTile(title: Text('Auto-backup albums'), subtitle: Text('Runs in the background on Wi-Fi into the "Backups" folder.')),
+          if (denied)
+            ListTile(
+              leading: const Icon(Icons.warning_amber),
+              title: const Text('Photo access is off'),
+              trailing: TextButton(onPressed: PhotoManager.openSetting, child: const Text('Open settings')),
+            ),
+          for (final a in albums)
+            SwitchListTile(
+              title: Text(a.name),
+              value: enabled.contains(a.id),
+              onChanged: (v) async {
+                await backup.setEnabled(a.id, v);
+                _load();
+              },
+            ),
+          ListTile(
+            leading: const Icon(Icons.backup),
+            title: const Text('Back up now'),
+            subtitle: backingUp ? LinearProgressIndicator(value: progress) : null,
+            onTap: backingUp || enabled.isEmpty ? null : _backupNow,
+          ),
+          const Divider(),
+          ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
+          if (pin)
+            ListTile(
+              leading: const Icon(Icons.lock_open),
+              title: const Text('Remove PIN'),
+              onTap: () async {
+                await removePin();
+                _load();
+              },
+            ),
+          const Divider(),
+          ListTile(leading: const Icon(Icons.cleaning_services), title: const Text('Clear cache'), subtitle: const Text('Temporary files and Telegram download cache'), onTap: _clearCache),
+        ]),
+      );
+}
