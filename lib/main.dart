@@ -12,6 +12,7 @@ import 'services/security_service.dart';
 import 'services/telegram_cloud.dart';
 import 'ui/common.dart';
 import 'ui/faces_screen.dart';
+import 'ui/gallery_screen.dart';
 
 final cloud = TelegramCloud();
 const _secure = FlutterSecureStorage();
@@ -423,6 +424,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('AuraCloud'), actions: [
+          IconButton(icon: const Icon(Icons.photo_library), tooltip: 'Gallery', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const GalleryScreen()))),
           IconButton(icon: const Icon(Icons.search), onPressed: () => showSearch(context: context, delegate: CloudSearch(folders))),
           IconButton(icon: const Icon(Icons.face), tooltip: 'People', onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => FacesScreen(cloud: cloud)))),
           IconButton(icon: const Icon(Icons.settings), onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()))),
