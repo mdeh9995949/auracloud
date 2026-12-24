@@ -796,6 +796,15 @@ class _FolderViewState extends State<FolderView> {
     }
   }
 
+  Future<bool> _move(List<CloudFile> list, String box) async {
+    for (final f in list) {
+      await cloud.moveTo(f, box);
+    }
+    toast(box == 'archive' ? 'Archived' : 'Hidden');
+    if (mounted) await _load();
+    return true;
+  }
+
   Future<bool> _favorite(List<CloudFile> list) async {
     final ids = await favoriteIds();
     for (final f in list) {
@@ -836,15 +845,29 @@ class _FolderViewState extends State<FolderView> {
       leading: IconButton(icon: const Icon(Icons.close), onPressed: idle ? () => setState(selected.clear) : null),
       title: Text(busy ?? '${selected.length}'),
       actions: [
-        IconButton(icon: const Icon(Icons.select_all), tooltip: 'Select all', onPressed: idle ? () => setState(() {
-              for (final f in files) {
-                selected[f.messageIds.first] = f;
-              }
-            }) : null),
         IconButton(icon: const Icon(Icons.star), tooltip: 'Favorite', onPressed: idle ? () => _bulk(_favorite) : null),
         IconButton(icon: const Icon(Icons.download_for_offline), tooltip: 'Save for offline', onPressed: idle ? () => _bulk(_offline) : null),
         IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: idle ? () => _bulk((l) => shareCloudFiles(l, _progress)) : null),
         IconButton(icon: const Icon(Icons.delete), tooltip: 'Delete', onPressed: idle ? () => _bulk(_trash) : null),
+        PopupMenuButton<String>(
+          enabled: idle,
+          onSelected: (v) {
+            if (v == 'all') {
+              setState(() {
+                for (final f in files) {
+                  selected[f.messageIds.first] = f;
+                }
+              });
+            } else {
+              _bulk((list) => _move(list, v));
+            }
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'all', child: Text('Select all')),
+            PopupMenuItem(value: 'archive', child: Text('Archive')),
+            PopupMenuItem(value: 'hidden', child: Text('Hide')),
+          ],
+        ),
       ],
     );
   }
@@ -1142,20 +1165,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           const Divider(),
           ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
-          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Trash'), subtitle: const Text('Restore or permanently delete files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TrashScreen()))),
+          ListTile(leading: const Icon(Icons.archive_outlined), title: const Text('Archive'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('archive', 'Archive')))),
+          ListTile(leading: const Icon(Icons.visibility_off_outlined), title: const Text('Hidden'), subtitle: Text(pin ? 'Asks for your PIN' : 'Set a PIN to protect this'), onTap: () => openHidden(context)),
+          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Trash'), subtitle: const Text('Restore or permanently delete files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('trash', 'Trash')))),
           ListTile(leading: const Icon(Icons.cleaning_services), title: const Text('Clear cache'), subtitle: const Text('Temporary files and Telegram download cache'), onTap: _clearCache),
         ]),
       );
 }
 
-// ============================ Trash ============================
-class TrashScreen extends StatefulWidget {
-  const TrashScreen({super.key});
+// ============================ Archive, Hidden, Trash ============================
+/// Opens Hidden files, asking for the app PIN first if one is set.
+Future<void> openHidden(BuildContext context) async {
+  if (await hasPin()) {
+    if (!context.mounted) return;
+    final ctl = TextEditingController();
+    final entered = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enter PIN'),
+        content: TextField(controller: ctl, autofocus: true, obscureText: true, keyboardType: TextInputType.number),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('Open')),
+        ],
+      ),
+    );
+    if (entered == null) return;
+    final result = await verifyPin(entered);
+    if (result != PinResult.ok) {
+      toast(result == PinResult.locked ? 'Too many tries. Wait a little.' : 'Wrong PIN');
+      return;
+    }
+  }
+  if (!context.mounted) return;
+  await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('hidden', 'Hidden')));
+}
+class BoxScreen extends StatefulWidget {
+  final String box, title;
+  const BoxScreen(this.box, this.title, {super.key});
   @override
-  State<TrashScreen> createState() => _TrashScreenState();
+  State<BoxScreen> createState() => _BoxScreenState();
 }
 
-class _TrashScreenState extends State<TrashScreen> {
+class _BoxScreenState extends State<BoxScreen> {
   List<CloudFile>? files;
   String? error;
 
@@ -1167,7 +1219,7 @@ class _TrashScreenState extends State<TrashScreen> {
 
   Future<void> _load() async {
     try {
-      files = await cloud.listFiles(trashed: true);
+      files = await cloud.listFiles(box: widget.box);
       error = null;
     } catch (e) {
       error = '$e';
@@ -1176,7 +1228,7 @@ class _TrashScreenState extends State<TrashScreen> {
   }
 
   Future<void> _restore(CloudFile f) async {
-    await cloud.restoreFile(f);
+    await cloud.moveTo(f, '');
     toast('Restored ${f.name}');
     await _load();
   }
@@ -1206,22 +1258,31 @@ class _TrashScreenState extends State<TrashScreen> {
   Widget build(BuildContext context) {
     final list = files;
     return Scaffold(
-      appBar: AppBar(title: const Text('Trash')),
+      appBar: AppBar(title: Text(widget.title)),
       body: error != null
-          ? Padding(padding: const EdgeInsets.all(24), child: Text('Could not load Trash:\n$error'))
+          ? Padding(padding: const EdgeInsets.all(24), child: Text('Could not load ${widget.title}:\n$error'))
           : list == null
               ? const Center(child: CircularProgressIndicator())
               : list.isEmpty
-                  ? const Center(child: Text('Trash is empty.'))
+                  ? Center(child: Text('${widget.title} is empty.'))
                   : ListView(children: [
                       for (final f in list)
                         ListTile(
+                          onTap: widget.box == 'trash' ? null : () => openCloudFile(context, f),
                           leading: Icon(fileIcon(f.name)),
                           title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                           subtitle: Text(mb(f.size)),
                           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                             IconButton(icon: const Icon(Icons.restore), tooltip: 'Restore', onPressed: () => _restore(f)),
-                            IconButton(icon: const Icon(Icons.delete_forever), tooltip: 'Delete forever', onPressed: () => _deleteForever(f)),
+                            widget.box == 'trash'
+                                ? IconButton(icon: const Icon(Icons.delete_forever), tooltip: 'Delete forever', onPressed: () => _deleteForever(f))
+                                : IconButton(
+                                    icon: const Icon(Icons.delete_outline),
+                                    tooltip: 'Move to Trash',
+                                    onPressed: () async {
+                                      await cloud.deleteFile(f);
+                                      await _load();
+                                    }),
                           ]),
                         ),
                     ]),
