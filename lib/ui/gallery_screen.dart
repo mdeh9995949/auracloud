@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import '../main.dart' show cloud, makeAllOffline, openCloudFile, shareCloudFiles;
+import '../main.dart' show cloud, makeAllOffline, openCloudFile, saveToPhone, shareCloudFiles;
 import '../services/telegram_cloud.dart';
 import 'common.dart';
 
@@ -68,6 +68,21 @@ class _GalleryScreenState extends State<GalleryScreen> {
   }
 
   Future<void> _moveSelected(String box) async {
+    if (box == 'phone') {
+      _progress('Downloading…');
+      try {
+        await saveToPhone(selected.values.toList(), _progress);
+      } catch (e) {
+        toast('Download failed: $e');
+      }
+      if (mounted) {
+        setState(() {
+          busy = null;
+          selected.clear();
+        });
+      }
+      return;
+    }
     try {
       for (final f in selected.values.toList()) {
         await cloud.moveTo(f, box);
@@ -152,6 +167,7 @@ class _GalleryScreenState extends State<GalleryScreen> {
                     enabled: busy == null,
                     onSelected: _moveSelected,
                     itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'phone', child: Text('Download to phone')),
                       PopupMenuItem(value: 'archive', child: Text('Archive')),
                       PopupMenuItem(value: 'hidden', child: Text('Hide')),
                     ],
