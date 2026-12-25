@@ -8,6 +8,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'services/backup_service.dart';
 import 'services/memory_service.dart';
 import 'services/security_service.dart';
@@ -701,6 +702,43 @@ Future<void> makeAllOffline(List<CloudFile> files, void Function(String) onProgr
   toast('Saved $saved of ${files.length} for offline');
 }
 
+/// Copies photos and videos into the phone gallery (album "AuraCloud").
+Future<void> saveToPhone(List<CloudFile> files, void Function(String) onProgress) async {
+  if (!(await PhotoManager.requestPermissionExtend()).hasAccess) {
+    toast('Photo access is off');
+    return;
+  }
+  var saved = 0, skipped = 0;
+  String? error;
+  for (var i = 0; i < files.length; i++) {
+    onProgress('Downloading ${i + 1} of ${files.length}…');
+    final f = files[i];
+    final isPhoto = _imageExt.contains(_ext(f.name));
+    if (!isPhoto && !_kinds['Videos']!.contains(_ext(f.name))) {
+      skipped++;
+      continue;
+    }
+    try {
+      final file = await offlineFile(f) ?? await cloud.download(f);
+      final AssetEntity? asset = isPhoto
+          ? await PhotoManager.editor.saveImageWithPath(file.path, title: f.name, relativePath: 'Pictures/AuraCloud')
+          : await PhotoManager.editor.saveVideo(file, title: f.name, relativePath: 'Movies/AuraCloud');
+      if (asset == null) throw StateError('The phone did not accept the file');
+      // It is already in the cloud, so auto-backup must not upload it again.
+      final p = await SharedPreferences.getInstance();
+      await p.reload();
+      await p.setStringList('backed_up_ids', {...?p.getStringList('backed_up_ids'), asset.id}.toList());
+      saved++;
+    } catch (e) {
+      error = '$e';
+    }
+  }
+  final failed = files.length - saved - skipped;
+  toast('Saved $saved to Gallery'
+      '${skipped == 0 ? '' : ' · $skipped not a photo or video'}'
+      '${failed == 0 ? '' : ' · $failed failed: $error'}');
+}
+
 class ImagePreview extends StatelessWidget {
   final File file;
   final String title;
@@ -858,12 +896,18 @@ class _FolderViewState extends State<FolderView> {
                   selected[f.messageIds.first] = f;
                 }
               });
+            } else if (v == 'phone') {
+              _bulk((list) async {
+                await saveToPhone(list, _progress);
+                return true;
+              });
             } else {
               _bulk((list) => _move(list, v));
             }
           },
           itemBuilder: (_) => const [
             PopupMenuItem(value: 'all', child: Text('Select all')),
+            PopupMenuItem(value: 'phone', child: Text('Download to phone')),
             PopupMenuItem(value: 'archive', child: Text('Archive')),
             PopupMenuItem(value: 'hidden', child: Text('Hide')),
           ],
@@ -1058,9 +1102,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _backupNow() async {
     try {
       await backup.run();
+      final s = BackupService.status.value;
+      if (!s.running && s.total == 0) toast('No new files to back up');
     } catch (e) {
       toast('Backup failed: $e');
     }
+  }
+
+  /// Forgets which photos were already uploaded, so the next backup sends them all.
+  Future<void> _resetBackupHistory() async {
+    if (BackupService.status.value.running) return toast('Wait for the backup to finish first.');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Back up everything again?'),
+        content: const Text('The next backup will upload every photo in the enabled albums. Photos still in the cloud will be duplicated.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Reset')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await (await SharedPreferences.getInstance()).remove('backed_up_ids');
+    toast('Done. Now tap "Back up now".');
   }
 
   Widget _backupPanel(BackupStatus s) {
@@ -1135,7 +1200,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('Settings')),
         body: ListView(children: [
-          const ListTile(title: Text('Auto-backup albums'), subtitle: Text('Runs in the background on Wi-Fi into the "Backups" folder.')),
+          const ListTile(title: Text('Auto-backup albums'), subtitle: Text('Runs in the background on Wi-Fi. Each album goes into a folder of its own name.')),
           if (denied)
             ListTile(
               leading: const Icon(Icons.warning_amber),
@@ -1152,6 +1217,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           ValueListenableBuilder(valueListenable: BackupService.status, builder: (_, s, __) => _backupPanel(s)),
+          ListTile(leading: const Icon(Icons.restart_alt), title: const Text('Back up everything again'), subtitle: const Text('Use this if files were deleted from the cloud'), onTap: _resetBackupHistory),
           const Divider(),
           ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
           if (pin)
