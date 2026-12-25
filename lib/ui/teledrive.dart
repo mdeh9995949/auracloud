@@ -3,38 +3,108 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
-import '../main.dart' show ImagePreview, cloud, fileIcon, shareLocalFile;
+import 'package:shared_preferences/shared_preferences.dart';
+import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
 import 'common.dart';
 
-// Read-only view of TeleDrive's channel. Nothing here sends, edits or deletes messages.
+// The main page: a read-only view of the storage channel (TeleDrive's format). Nothing here sends, edits or deletes messages.
 //
 // Caption: "td1:" + JSON. n name, p folder path, fid folder id, m mime, s size, mt modified,
 // hd hidden, ar archived, fv favorite, tr trashed, e encrypted, pc/pi split parts.
 // Folders: the newest "#teledrive-folders" document; its "co" list replaces old captions.
 
 class _Item {
-  final String id, name, folder, mime;
+  final String id, name, path, mime;
+  final String? folderId;
   final int size, modified, parts;
   final bool favorite;
-  int? thumbId;
-  final fileIds = <int, int>{}; // part index -> TDLib file id
-  _Item(this.id, this.name, this.folder, this.mime, this.size, this.modified, this.parts, this.favorite);
-  bool get complete => fileIds.length >= parts;
+  final Map<int, int> messages; // part index -> message id
+  _Item(this.id, this.name, this.path, this.folderId, this.mime, this.size, this.modified, this.parts,
+      this.favorite, this.messages);
+  bool get complete => messages.length >= parts;
+  bool get isMedia => mime.startsWith('image/') || mime.startsWith('video/');
+  /// The folder's current name if it is known, else the path stored with the file.
+  String get folder => _drive.folders.containsKey(folderId) ? _pathOf(folderId) : path;
+
+  Map<String, dynamic> toJson() => {
+        'i': id, 'n': name, 'p': path, 'f': folderId, 'm': mime, 's': size, 't': modified, 'c': parts,
+        'v': favorite, 'x': {for (final e in messages.entries) '${e.key}': e.value},
+      };
+  static _Item fromJson(Map<String, dynamic> j) => _Item(j['i'], j['n'], j['p'], j['f'], j['m'], j['s'], j['t'], j['c'],
+      j['v'], {for (final e in (j['x'] as Map).entries) int.parse(e.key as String): e.value as int});
 }
 
 class _Drive {
-  final items = <_Item>[];
   final byId = <String, _Item>{};
   final waitingParts = <String, Map<int, int>>{}; // parts seen before part 0
   final folders = <String, Map<String, dynamic>>{};
   final overrides = <int, String>{};
   final privatePaths = <String>{};
   int? chatId;
-  int fromId = 0, locked = 0;
-  bool finished = false;
+  int oldest = 0, newest = 0, locked = 0;
+  bool finished = false, restored = false;
+
+  Future<File> get _file async => File('${(await getApplicationDocumentsDirectory()).path}/drive_index.json');
+
+  Future<void> save() async {
+    final data = jsonEncode({
+      'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
+      'folders': folders.values.toList(),
+      'co': [for (final e in overrides.entries) {'m': e.key, 'c': e.value}],
+      'items': [for (final i in byId.values) i.toJson()],
+      'waiting': {for (final e in waitingParts.entries) e.key: {for (final p in e.value.entries) '${p.key}': p.value}},
+    });
+    final file = await _file;
+    final temp = await File('${file.path}.tmp').writeAsString(data);
+    await temp.rename(file.path);
+  }
+
+  Future<void> restore() async {
+    if (restored) return;
+    restored = true;
+    try {
+      final j = jsonDecode(await (await _file).readAsString()) as Map<String, dynamic>;
+      setFolders(j['folders'] as List, j['co'] as List);
+      for (final i in j['items'] as List) {
+        final item = _Item.fromJson(i as Map<String, dynamic>);
+        byId[item.id] = item;
+      }
+      for (final e in (j['waiting'] as Map).entries) {
+        waitingParts[e.key as String] = {for (final p in (e.value as Map).entries) int.parse(p.key as String): p.value as int};
+      }
+      chatId = j['chat'];
+      oldest = j['oldest'];
+      newest = j['newest'];
+      locked = j['locked'];
+      finished = j['finished'];
+    } catch (_) {} // no saved list yet, or an unreadable one: read the channel again
+  }
+
+  void setFolders(List list, List captions) {
+    folders.clear();
+    overrides.clear();
+    privatePaths.clear();
+    for (final f in list) {
+      folders[f['id'] as String] = f as Map<String, dynamic>;
+    }
+    for (final o in captions) {
+      overrides[o['m'] as int] = o['c'] as String;
+    }
+    for (final id in folders.keys) {
+      if (_private(id)) privatePaths.add(_pathOf(id));
+    }
+  }
+
+  Future<void> forget() async {
+    final file = await _file;
+    if (await file.exists()) await file.delete();
+  }
 }
 
-_Drive _drive = _Drive(); // kept while the app runs; the refresh button reads again
+_Drive _drive = _Drive();
+
+bool _visible(_Item i) =>
+    !_private(i.folderId) && !_drive.privatePaths.any((p) => i.folder == p || i.folder.startsWith('$p/'));
 
 bool _marked(Map<String, dynamic> m) => m['hd'] == true || m['ar'] == true || m['tr'] != null;
 
@@ -70,40 +140,90 @@ Future<String> _download(int fileId) async {
   return path;
 }
 
-class TeleDriveScreen extends StatefulWidget {
-  const TeleDriveScreen({super.key});
-  @override
-  State<TeleDriveScreen> createState() => _TeleDriveScreenState();
+/// File and thumbnail ids of a message, looked up when needed.
+final _media = <int, Future<({int file, int? thumb})>>{};
+
+Map<String, dynamic>? _mediaOf(dynamic content) {
+  for (final k in ['document', 'video', 'audio', 'animation']) {
+    final m = content?[k];
+    if (m != null) return {'file': m[k]['id'], 'thumb': m['thumbnail']?['file']?['id']};
+  }
+  return null;
 }
 
-class _TeleDriveScreenState extends State<TeleDriveScreen> {
-  final thumbs = <int, Future<String>>{};
+Future<({int file, int? thumb})> _lookup(int messageId) => _media[messageId] ??= () async {
+      await cloud.ensureOpen();
+      final m = await cloud.td.call({'@type': 'getMessage', 'chat_id': _drive.chatId, 'message_id': messageId});
+      final media = _mediaOf(m['content']);
+      if (media == null) throw StateError('This file is no longer in the channel');
+      return (file: media['file'] as int, thumb: media['thumb'] as int?);
+    }();
+
+final _thumbs = <int, Future<String?>>{};
+
+Future<String?> _thumbnail(_Item item) => _thumbs[item.messages[0]!] ??= () async {
+      final thumb = (await _lookup(item.messages[0]!)).thumb;
+      return thumb == null ? null : await _download(thumb);
+    }();
+
+class DriveHome extends StatefulWidget {
+  const DriveHome({super.key});
+  @override
+  State<DriveHome> createState() => _DriveHomeState();
+}
+
+class _DriveHomeState extends State<DriveHome> {
   String folder = '';
+  int tab = 0;
   bool favoritesOnly = false, loading = false;
   String? error;
 
   @override
   void initState() {
     super.initState();
-    _scan();
+    _sync();
   }
 
+  Future<bool> _isStorage(int chatId, {required bool marker}) async {
+    final c = await cloud.td.call({'@type': 'getChat', 'chat_id': chatId});
+    final type = c['type'];
+    if (type?['@type'] != 'chatTypeSupergroup' || type['is_channel'] != true) return false;
+    if (!marker) return true;
+    final group = await cloud.td.call({'@type': 'getSupergroup', 'supergroup_id': type['supergroup_id']});
+    if (group['status']?['@type'] != 'chatMemberStatusCreator') return false;
+    final full = await cloud.td.call({'@type': 'getSupergroupFullInfo', 'supergroup_id': type['supergroup_id']});
+    return (full['description'] as String? ?? '').contains('#teledrive-storage');
+  }
+
+  /// Found by its description, so the channel can be renamed.
   Future<void> _findChannel() async {
-    await cloud.ensureOpen();
-    for (final method in ['searchChats', 'searchChatsOnServer']) {
-      final found = await cloud.td.call({'@type': method, 'query': 'TeleDrive', 'limit': 20});
-      for (final id in (found['chat_ids'] as List? ?? const [])) {
-        final c = await cloud.td.call({'@type': 'getChat', 'chat_id': id});
-        if (c['title'] == 'TeleDrive' && c['type']?['is_channel'] == true) {
-          _drive.chatId = id as int;
+    final prefs = await SharedPreferences.getInstance();
+    final saved = _drive.chatId ?? prefs.getInt('drive_chat_id');
+    if (saved != null) {
+      try {
+        if (await _isStorage(saved, marker: false)) {
+          _drive.chatId = saved;
           return;
         }
+      } catch (_) {}
+    }
+    try {
+      for (var i = 0; i < 50; i++) {
+        await cloud.td.call({'@type': 'loadChats', 'chat_list': {'@type': 'chatListMain'}, 'limit': 100});
+      }
+    } catch (_) {} // an error means everything is loaded
+    final all = await cloud.td.call({'@type': 'getChats', 'chat_list': {'@type': 'chatListMain'}, 'limit': 1000});
+    for (final id in (all['chat_ids'] as List? ?? const [])) {
+      if (await _isStorage(id as int, marker: true)) {
+        _drive.chatId = id;
+        await prefs.setInt('drive_chat_id', id);
+        return;
       }
     }
-    throw StateError('No channel named "TeleDrive" was found.');
+    throw StateError('Your storage channel was not found.');
   }
 
-  /// Must succeed before any file is listed, or hidden folders could show.
+  /// Must succeed once before any file is listed, or hidden folders could show.
   Future<void> _loadFolders() async {
     final r = await cloud.td.call({
       '@type': 'searchChatMessages',
@@ -119,71 +239,96 @@ class _TeleDriveScreenState extends State<TeleDriveScreen> {
       if (m['content']?['document'] == null) continue;
       if (newest == null || (m['id'] as int) > (newest['id'] as int)) newest = m as Map<String, dynamic>;
     }
-    if (newest == null) throw StateError('TeleDrive folder information was not found, so nothing is shown.');
+    if (newest == null) throw StateError('Folder information was not found, so nothing is shown.');
     final path = await _download(newest['content']['document']['document']['id'] as int);
     final state = jsonDecode(await File(path).readAsString()) as Map<String, dynamic>;
-    for (final f in (state['f'] as List? ?? const [])) {
-      _drive.folders[f['id'] as String] = f as Map<String, dynamic>;
-    }
-    for (final o in (state['co'] as List? ?? const [])) {
-      _drive.overrides[o['m'] as int] = o['c'] as String;
-    }
-    for (final id in _drive.folders.keys) {
-      if (_private(id)) _drive.privatePaths.add(_pathOf(id));
-    }
+    _drive.setFolders(state['f'] as List? ?? const [], state['co'] as List? ?? const []);
   }
 
-  Future<void> _scan() async {
-    if (loading || _drive.finished) return;
+  Future<List> _history(int fromId) async {
+    final r = await cloud.td.call({
+      '@type': 'getChatHistory',
+      'chat_id': _drive.chatId,
+      'from_message_id': fromId,
+      'offset': 0,
+      'limit': 100,
+      'only_local': false,
+    });
+    return r['messages'] as List? ?? const [];
+  }
+
+  /// Shows the saved list at once, then reads only what is new (or still unread).
+  Future<void> _sync() async {
+    if (loading) return;
     setState(() {
       loading = true;
       error = null;
     });
     final drive = _drive;
     try {
-      if (drive.chatId == null) await _findChannel();
-      if (drive.folders.isEmpty) await _loadFolders();
+      await drive.restore();
+      if (mounted) setState(() {});
+      await cloud.ensureOpen();
+      await _findChannel();
+      try {
+        await _loadFolders();
+      } catch (_) {
+        if (drive.folders.isEmpty) rethrow; // without a saved copy, show nothing
+      }
+
+      // New messages since last time.
+      if (drive.newest > 0) {
+        var from = 0, top = drive.newest;
+        var reached = false;
+        while (!reached && mounted) {
+          final messages = await _history(from);
+          if (messages.isEmpty) break;
+          for (final m in messages) {
+            from = m['id'] as int;
+            if (from <= drive.newest) {
+              reached = true;
+              break;
+            }
+            if (from > top) top = from;
+            _add(m as Map<String, dynamic>);
+          }
+        }
+        if (reached) drive.newest = top;
+      }
+
+      // The first read, or the rest of an interrupted one.
+      var pages = 0;
       while (!drive.finished && mounted) {
-        final r = await cloud.td.call({
-          '@type': 'getChatHistory',
-          'chat_id': drive.chatId,
-          'from_message_id': drive.fromId,
-          'offset': 0,
-          'limit': 100,
-          'only_local': false,
-        });
-        final messages = r['messages'] as List? ?? const [];
+        final messages = await _history(drive.oldest);
         if (messages.isEmpty) drive.finished = true;
         for (final m in messages) {
-          drive.fromId = m['id'] as int;
+          final id = m['id'] as int;
+          if (id > drive.newest) drive.newest = id;
+          drive.oldest = id;
           _add(m as Map<String, dynamic>);
         }
+        if (++pages % 20 == 0) await drive.save();
         if (mounted) setState(() {});
       }
     } catch (e) {
       error = '$e';
     }
+    try {
+      if (drive.byId.isNotEmpty) await drive.save();
+    } catch (_) {}
     if (mounted) setState(() => loading = false);
   }
 
   void _add(Map<String, dynamic> message) {
     final content = message['content'];
-    final caption = _drive.overrides[message['id']] ?? content?['caption']?['text'] as String?;
+    final messageId = message['id'] as int;
+    final caption = _drive.overrides[messageId] ?? content?['caption']?['text'] as String?;
     if (caption == null) return;
     if (caption.startsWith('tde1:') || caption.startsWith('tdk1:')) {
       _drive.locked++;
       return;
     }
-    if (!caption.startsWith('td1:')) return;
-    Map<String, dynamic>? media;
-    var kind = '';
-    for (final k in ['document', 'video', 'audio', 'animation']) {
-      if (content[k] != null) {
-        media = content[k] as Map<String, dynamic>;
-        kind = k;
-      }
-    }
-    if (media == null) return;
+    if (!caption.startsWith('td1:') || _mediaOf(content) == null) return;
     try {
       final meta = jsonDecode(caption.substring(4)) as Map<String, dynamic>;
       if (meta['e'] == true) {
@@ -194,38 +339,46 @@ class _TeleDriveScreenState extends State<TeleDriveScreen> {
       final count = meta['pc'] as int? ?? 0;
       final parts = count > 1 ? count : 1;
       final index = parts > 1 ? meta['pi'] as int? ?? 0 : 0;
-      final fileId = media[kind]['id'] as int;
       final known = _drive.byId[id];
       if (index > 0) {
         if (known != null) {
-          known.fileIds[index] = fileId;
+          known.messages[index] = messageId;
         } else {
-          (_drive.waitingParts[id] ??= {})[index] = fileId;
+          (_drive.waitingParts[id] ??= {})[index] = messageId;
         }
         return;
       }
-      if (known != null || _marked(meta)) return;
-      final folderId = meta['fid'] as String?;
-      final path = _drive.folders.containsKey(folderId) ? _pathOf(folderId) : _trim(meta['p'] as String? ?? '');
-      if (_private(folderId) || _drive.privatePaths.any((p) => path == p || path.startsWith('$p/'))) return;
-      final item = _Item(id, meta['n'] as String, path, meta['m'] as String? ?? '', meta['s'] as int? ?? 0,
-          meta['mt'] as int? ?? 0, parts, meta['fv'] == true)
-        ..thumbId = media['thumbnail']?['file']?['id'] as int?
-        ..fileIds[0] = fileId
-        ..fileIds.addAll(_drive.waitingParts.remove(id) ?? {});
-      _drive.byId[id] = item;
-      _drive.items.add(item);
+      // Keep the newest copy of a file.
+      if (known != null && known.messages[0]! >= messageId) return;
+      if (_marked(meta)) {
+        _drive.byId.remove(id);
+        return;
+      }
+      _drive.byId[id] = _Item(id, meta['n'] as String, _trim(meta['p'] as String? ?? ''), meta['fid'] as String?,
+          meta['m'] as String? ?? '', meta['s'] as int? ?? 0, meta['mt'] as int? ?? 0, parts, meta['fv'] == true,
+          {...?known?.messages, ...?_drive.waitingParts.remove(id), 0: messageId});
     } catch (_) {} // not a caption this app understands
+  }
+
+  Future<void> _readAgain() async {
+    await _drive.forget();
+    final chat = _drive.chatId;
+    _drive = _Drive()
+      ..chatId = chat
+      ..restored = true;
+    _media.clear();
+    _thumbs.clear();
+    await _sync();
   }
 
   Future<File> _fetch(_Item item) async {
     if (!item.complete) throw StateError('Not all parts have been found yet');
-    if (item.parts == 1) return File(await _download(item.fileIds[0]!));
-    final out = File('${(await getTemporaryDirectory()).path}/td_${item.id}_${item.name.replaceAll('/', '_')}');
+    if (item.parts == 1) return File(await _download((await _lookup(item.messages[0]!)).file));
+    final out = File('${(await getTemporaryDirectory()).path}/part_${item.id}_${item.name.replaceAll('/', '_')}');
     final sink = out.openWrite();
     try {
       for (var i = 0; i < item.parts; i++) {
-        await sink.addStream(File(await _download(item.fileIds[i]!)).openRead());
+        await sink.addStream(File(await _download((await _lookup(item.messages[i]!)).file)).openRead());
       }
     } finally {
       await sink.close();
@@ -247,28 +400,25 @@ class _TeleDriveScreenState extends State<TeleDriveScreen> {
         if (r.type != ResultType.done) toast('Cannot open: ${r.message}');
       }
     } catch (e) {
+      _media.clear(); // look the messages up again next time, e.g. after being offline
+      _thumbs.clear();
       toast('Could not open: $e');
     }
   }
 
-  Widget _leading(_Item item) {
-    final thumb = item.thumbId;
-    if (thumb == null) return Icon(fileIcon(item.name));
-    return SizedBox.square(
-      dimension: 52,
-      child: FutureBuilder<String>(
-        future: thumbs[thumb] ??= _download(thumb),
-        builder: (_, s) => s.hasData ? Image.file(File(s.data!), fit: BoxFit.cover, cacheWidth: 120) : Icon(fileIcon(item.name)),
-      ),
-    );
-  }
+  Widget _thumbView(_Item item, {int width = 360}) => FutureBuilder<String?>(
+        key: ValueKey(item.id),
+        future: _thumbnail(item),
+        builder: (_, s) => s.data != null
+            ? Image.file(File(s.data!), fit: BoxFit.cover, cacheWidth: width)
+            : Icon(fileIcon(item.name)),
+      );
 
-  @override
-  Widget build(BuildContext context) {
+  List<Widget> _fileSlivers(List<_Item> all) {
     final subfolders = <String, int>{};
     final files = <_Item>[];
     final prefix = folder.isEmpty ? '' : '$folder/';
-    for (final item in _drive.items) {
+    for (final item in all) {
       if (favoritesOnly) {
         if (item.favorite) files.add(item);
       } else if (item.folder == folder) {
@@ -278,30 +428,95 @@ class _TeleDriveScreenState extends State<TeleDriveScreen> {
         subfolders[next] = (subfolders[next] ?? 0) + 1;
       }
     }
-    final names = subfolders.keys.toList()..sort();
+    final names = subfolders.keys.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return [
+      SliverList(
+        delegate: SliverChildBuilderDelegate(childCount: names.length + files.length, (_, i) {
+          if (i < names.length) {
+            return ListTile(
+              leading: const Icon(Icons.folder, size: 40),
+              title: Text(names[i]),
+              trailing: Text('${subfolders[names[i]]}'),
+              onTap: () => setState(() => folder = '$prefix${names[i]}'),
+            );
+          }
+          final item = files[i - names.length];
+          return ListTile(
+            leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
+            title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(mb(item.size)),
+            trailing: IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
+            onTap: () => _open(item),
+          );
+        }),
+      ),
+    ];
+  }
+
+  List<Widget> _photoSlivers(List<_Item> all) {
+    final days = <String, List<_Item>>{};
+    for (final item in all.where((i) => i.isMedia)) {
+      final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
+      (days['${t.day}/${t.month}/${t.year}'] ??= []).add(item);
+    }
+    return [
+      for (final day in days.entries) ...[
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
+            child: Text(day.key, style: Theme.of(context).textTheme.titleMedium),
+          ),
+        ),
+        SliverGrid(
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+          delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) {
+            final item = day.value[i];
+            return GestureDetector(
+              onTap: () => _open(item),
+              child: Stack(fit: StackFit.expand, children: [
+                ColoredBox(color: Colors.white10, child: _thumbView(item)),
+                if (item.mime.startsWith('video/'))
+                  const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
+              ]),
+            );
+          }),
+        ),
+      ],
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = _drive.byId.values.where(_visible).toList()..sort((a, b) => b.modified.compareTo(a.modified));
+    final total = all.fold<int>(0, (sum, i) => sum + i.size);
+    final atRoot = folder.isEmpty || tab == 1;
     return PopScope(
-      canPop: folder.isEmpty,
+      canPop: atRoot,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) setState(() => folder = folder.contains('/') ? folder.substring(0, folder.lastIndexOf('/')) : '');
       },
       child: Scaffold(
         appBar: AppBar(
-          title: Text(favoritesOnly ? 'Favorites' : folder.isEmpty ? 'TeleDrive' : folder.split('/').last),
+          title: Text(favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last),
           actions: [
-            IconButton(
-              icon: Icon(favoritesOnly ? Icons.star : Icons.star_border),
-              tooltip: 'Favorites',
-              onPressed: () => setState(() => favoritesOnly = !favoritesOnly),
-            ),
-            IconButton(
-              icon: const Icon(Icons.refresh),
-              tooltip: 'Read again',
-              onPressed: loading
-                  ? null
-                  : () {
-                      _drive = _Drive();
-                      _scan();
-                    },
+            if (tab == 0)
+              IconButton(
+                icon: Icon(favoritesOnly ? Icons.star : Icons.star_border),
+                tooltip: 'Favorites',
+                onPressed: () => setState(() => favoritesOnly = !favoritesOnly),
+              ),
+            PopupMenuButton<String>(
+              onSelected: (v) {
+                if (v == 'all') {
+                  if (!loading) _readAgain();
+                } else {
+                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'settings', child: Text('Settings')),
+                PopupMenuItem(value: 'all', child: Text('Read everything again')),
+              ],
             ),
           ],
         ),
@@ -310,33 +525,28 @@ class _TeleDriveScreenState extends State<TeleDriveScreen> {
           Padding(
             padding: const EdgeInsets.all(8),
             child: Text(error ??
-                '${_drive.items.length} files${loading ? ' · still reading…' : ''}'
+                '${all.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
                     '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
           ),
           Expanded(
-            child: ListView.builder(
-              itemCount: names.length + files.length,
-              itemBuilder: (_, i) {
-                if (i < names.length) {
-                  return ListTile(
-                    leading: const Icon(Icons.folder),
-                    title: Text(names[i]),
-                    trailing: Text('${subfolders[names[i]]}'),
-                    onTap: () => setState(() => folder = '$prefix${names[i]}'),
-                  );
-                }
-                final item = files[i - names.length];
-                return ListTile(
-                  leading: _leading(item),
-                  title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(mb(item.size)),
-                  trailing: IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
-                  onTap: () => _open(item),
-                );
-              },
+            child: RefreshIndicator(
+              onRefresh: _sync,
+              child: CustomScrollView(
+                key: PageStorageKey('$tab/$folder'),
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: tab == 0 ? _fileSlivers(all) : _photoSlivers(all),
+              ),
             ),
           ),
         ]),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: tab,
+          onDestinationSelected: (i) => setState(() => tab = i),
+          destinations: const [
+            NavigationDestination(icon: Icon(Icons.folder), label: 'Files'),
+            NavigationDestination(icon: Icon(Icons.photo_library), label: 'Photos'),
+          ],
+        ),
       ),
     );
   }
