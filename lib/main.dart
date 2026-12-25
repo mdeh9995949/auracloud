@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -729,8 +730,10 @@ Future<void> saveToPhone(List<CloudFile> files, void Function(String) onProgress
       await p.reload();
       await p.setStringList('backed_up_ids', {...?p.getStringList('backed_up_ids'), asset.id}.toList());
       saved++;
+      await logTransfer('download', f.name, 'Gallery');
     } catch (e) {
       error = '$e';
+      await logTransfer('download', f.name, 'Gallery', error: error);
     }
   }
   final failed = files.length - saved - skipped;
@@ -1230,6 +1233,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           const Divider(),
+          ListTile(leading: const Icon(Icons.swap_vert), title: const Text('Transfer history'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
           ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
           ListTile(leading: const Icon(Icons.archive_outlined), title: const Text('Archive'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('archive', 'Archive')))),
           ListTile(leading: const Icon(Icons.visibility_off_outlined), title: const Text('Hidden'), subtitle: Text(pin ? 'Asks for your PIN' : 'Set a PIN to protect this'), onTap: () => openHidden(context)),
@@ -1352,6 +1356,75 @@ class _BoxScreenState extends State<BoxScreen> {
                           ]),
                         ),
                     ]),
+    );
+  }
+}
+
+// ============================ Transfer history ============================
+class HistoryScreen extends StatefulWidget {
+  const HistoryScreen({super.key});
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  List<Map<String, dynamic>>? items;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final p = await SharedPreferences.getInstance();
+    await p.reload();
+    final list = [for (final s in p.getStringList(kTransferLog) ?? const <String>[]) jsonDecode(s) as Map<String, dynamic>];
+    if (mounted) setState(() => items = list);
+  }
+
+  String _when(int ms) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${t.day}/${t.month}/${t.year} ${two(t.hour)}:${two(t.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = items;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Transfer history'), actions: [
+        IconButton(
+          icon: const Icon(Icons.delete_sweep),
+          tooltip: 'Clear history',
+          onPressed: () async {
+            await (await SharedPreferences.getInstance()).remove(kTransferLog);
+            await _load();
+          },
+        ),
+      ]),
+      body: list == null
+          ? const Center(child: CircularProgressIndicator())
+          : list.isEmpty
+              ? const Center(child: Text('No transfers yet.'))
+              : RefreshIndicator(
+                  onRefresh: _load,
+                  child: ListView.builder(
+                    itemCount: list.length,
+                    itemBuilder: (_, i) {
+                      final e = list[i];
+                      final error = e['error'] as String?;
+                      return ListTile(
+                        leading: Icon(
+                          error != null ? Icons.error_outline : (e['type'] == 'upload' ? Icons.upload : Icons.download),
+                          color: error != null ? Colors.redAccent : null,
+                        ),
+                        title: Text(e['name'] as String, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text('${_when(e['t'] as int)} · ${e['where']}${error == null ? '' : '\n$error'}'),
+                      );
+                    },
+                  ),
+                ),
     );
   }
 }
