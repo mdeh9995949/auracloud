@@ -385,6 +385,35 @@ class _DriveHomeState extends State<DriveHome> {
   String? uploading; // progress text
   String view = ''; // '', 'ar', 'hd' or 'tr'
   final selected = <String>{}; // item ids
+  String? query; // null while the search box is closed
+
+  /// Files and size by kind, shown when the count line is tapped.
+  void _showStorage(List<_Item> all) {
+    final count = <String, int>{}, size = <String, int>{};
+    for (final i in all) {
+      final kind = i.mime.startsWith('image/')
+          ? 'Photos'
+          : i.mime.startsWith('video/')
+              ? 'Videos'
+              : i.mime.startsWith('audio/')
+                  ? 'Audio'
+                  : i.name.toLowerCase().endsWith('.apk')
+                      ? 'Apps'
+                      : 'Other files';
+      count[kind] = (count[kind] ?? 0) + 1;
+      size[kind] = (size[kind] ?? 0) + i.size;
+    }
+    final kinds = count.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          for (final k in kinds)
+            ListTile(title: Text(k), subtitle: Text('${count[k]} files'), trailing: Text(mb(size[k]!))),
+        ]),
+      ),
+    );
+  }
 
   void _toggle(_Item item) {
     if (uploading != null) return;
@@ -629,13 +658,13 @@ class _DriveHomeState extends State<DriveHome> {
             : Icon(fileIcon(item.name)),
       );
 
-  List<Widget> _fileSlivers(List<_Item> all) {
+  List<Widget> _fileSlivers(List<_Item> all, {bool searching = false}) {
     final subfolders = <String, int>{};
     final files = <_Item>[];
     final prefix = folder.isEmpty ? '' : '$folder/';
     for (final item in all) {
-      if (view.isNotEmpty) {
-        files.add(item); // Archive, Hidden and Trash are plain lists
+      if (view.isNotEmpty || searching) {
+        files.add(item); // search results, Archive, Hidden and Trash are plain lists
       } else if (favoritesOnly) {
         if (item.favorite) files.add(item);
       } else if (item.folder == folder) {
@@ -716,15 +745,21 @@ class _DriveHomeState extends State<DriveHome> {
   Widget build(BuildContext context) {
     final all = _drive.byId.values.where((i) => i.box == view && _visible(i)).toList()
       ..sort((a, b) => b.modified.compareTo(a.modified));
-    final total = all.fold<int>(0, (sum, i) => sum + i.size);
+    final words = (query ?? '').trim().toLowerCase();
+    final shown = words.isEmpty
+        ? all
+        : all.where((i) => i.name.toLowerCase().contains(words) || i.folder.toLowerCase().contains(words)).toList();
+    final total = shown.fold<int>(0, (sum, i) => sum + i.size);
     final atRoot = folder.isEmpty || tab == 1;
     final viewName = const {'ar': 'Archive', 'hd': 'Hidden', 'tr': 'Trash'}[view];
     return PopScope(
-      canPop: atRoot && view.isEmpty && selected.isEmpty,
+      canPop: atRoot && view.isEmpty && selected.isEmpty && query == null,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (selected.isNotEmpty) {
           if (uploading == null) setState(selected.clear);
+        } else if (query != null) {
+          setState(() => query = null);
         } else if (view.isNotEmpty) {
           _show('');
         } else {
@@ -734,8 +769,19 @@ class _DriveHomeState extends State<DriveHome> {
       child: Scaffold(
         appBar: selected.isNotEmpty ? _selectionBar() : AppBar(
           leading: view.isEmpty ? null : IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => _show('')),
-          title: Text(viewName ?? (favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
+          title: query != null
+              ? TextField(
+                  autofocus: true,
+                  decoration: const InputDecoration(hintText: 'Search files or folders', border: InputBorder.none),
+                  onChanged: (v) => setState(() => query = v),
+                )
+              : Text(viewName ?? (favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
           actions: [
+            IconButton(
+              icon: Icon(query == null ? Icons.search : Icons.close),
+              tooltip: 'Search',
+              onPressed: () => setState(() => query = query == null ? '' : null),
+            ),
             if (tab == 0 && view.isEmpty)
               IconButton(
                 icon: Icon(favoritesOnly ? Icons.star : Icons.star_border),
@@ -773,17 +819,20 @@ class _DriveHomeState extends State<DriveHome> {
             Padding(padding: const EdgeInsets.all(8), child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
           Padding(
             padding: const EdgeInsets.all(8),
-            child: Text(error ??
-                '${all.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
-                    '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
+            child: InkWell(
+              onTap: () => _showStorage(shown),
+              child: Text(error ??
+                  '${shown.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
+                      '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
+            ),
           ),
           Expanded(
             child: RefreshIndicator(
               onRefresh: _sync,
               child: CustomScrollView(
-                key: PageStorageKey('$tab/$folder'),
+                key: PageStorageKey('$tab/$folder/$words'),
                 physics: const AlwaysScrollableScrollPhysics(),
-                slivers: tab == 0 ? _fileSlivers(all) : _photoSlivers(all),
+                slivers: tab == 0 ? _fileSlivers(shown, searching: words.isNotEmpty) : _photoSlivers(shown),
               ),
             ),
           ),
