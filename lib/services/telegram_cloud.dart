@@ -424,6 +424,28 @@ class TelegramCloud {
         }
       });
 
+  /// Posts [file] with [caption] to a chat and waits until Telegram has it.
+  Future<void> sendDocument(int chat, File file, String caption) => _track(() async {
+        await ensureOpen();
+        await td.call({'@type': 'getChat', 'chat_id': chat});
+        final m = await td.call({
+          '@type': 'sendMessage',
+          'chat_id': chat,
+          'input_message_content': {
+            '@type': 'inputMessageDocument',
+            'document': {
+              '@type': 'inputDocument',
+              'document': {'@type': 'inputFileLocal', 'path': file.path},
+              'disable_content_type_detection': true,
+            },
+            'caption': {'@type': 'formattedText', 'text': caption},
+          },
+        });
+        final done = Completer<void>();
+        _sendDone[m['id'] as int] = done;
+        await done.future;
+      });
+
   /// Lists logical files (parts merged). [folder] == null searches every folder.
   Future<List<CloudFile>> listFiles({CloudFolder? folder, String query = '', String box = ''}) async {
     final boxes = await _boxes();
