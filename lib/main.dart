@@ -1237,9 +1237,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ListTile(leading: const Icon(Icons.folder_shared_outlined), title: const Text('Old group files'), subtitle: const Text('Files saved before the channel'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HomeScreen()))),
           ListTile(leading: const Icon(Icons.swap_vert), title: const Text('Transfer history'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
           ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
-          ListTile(leading: const Icon(Icons.archive_outlined), title: const Text('Archive'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('archive', 'Archive')))),
-          ListTile(leading: const Icon(Icons.visibility_off_outlined), title: const Text('Hidden'), subtitle: Text(pin ? 'Asks for your PIN' : 'Set a PIN to protect this'), onTap: () => openHidden(context)),
-          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Trash'), subtitle: const Text('Restore or permanently delete files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('trash', 'Trash')))),
           ListTile(leading: const Icon(Icons.cleaning_services), title: const Text('Clear cache'), subtitle: const Text('Temporary files and Telegram download cache'), onTap: _clearCache),
         ]),
       );
