@@ -21,8 +21,9 @@ import 'video_screen.dart';
 // Folders: the newest "#teledrive-folders" document; its "co" list replaces old captions.
 
 class _Item {
-  final String id, name, path, mime;
-  final String? folderId;
+  final String id, mime;
+  String name, path;
+  String? folderId;
   final int size, modified, parts;
   bool favorite, hidden, archived;
   int? trashed;
@@ -453,8 +454,8 @@ class _DriveHomeState extends State<DriveHome> {
     if (mounted) _show('hd');
   }
 
-  /// Changes one mark in the file's caption and keeps everything else in it.
-  Future<void> _setMark(_Item item, String key, Object? value) async {
+  /// Changes some keys in the file's caption and keeps everything else in it. Null removes a key.
+  Future<void> _setMark(_Item item, Map<String, Object?> changes) async {
     final messageId = item.messages[0]!;
     if (_drive.overrides.containsKey(messageId)) throw StateError('${item.name} cannot be changed yet');
     final message = await cloud.td.call({'@type': 'getMessage', 'chat_id': _drive.chatId, 'message_id': messageId});
@@ -462,21 +463,76 @@ class _DriveHomeState extends State<DriveHome> {
     if (!caption.startsWith('td1:')) throw StateError('${item.name} cannot be changed');
     final meta = jsonDecode(caption.substring(4)) as Map<String, dynamic>;
     if (meta['id'] != item.id) throw StateError('${item.name} does not match its message');
-    if (value == null) {
-      meta.remove(key);
-    } else {
-      meta[key] = value;
-    }
+    changes.forEach((key, value) => value == null ? meta.remove(key) : meta[key] = value);
     await cloud.td.call({
       '@type': 'editMessageCaption',
       'chat_id': _drive.chatId,
       'message_id': messageId,
       'caption': {'@type': 'formattedText', 'text': 'td1:${jsonEncode(meta)}'},
     });
-    if (key == 'fv') item.favorite = value != null;
-    if (key == 'hd') item.hidden = value != null;
-    if (key == 'ar') item.archived = value != null;
-    if (key == 'tr') item.trashed = value as int?;
+    if (changes.containsKey('fv')) item.favorite = changes['fv'] != null;
+    if (changes.containsKey('hd')) item.hidden = changes['hd'] != null;
+    if (changes.containsKey('ar')) item.archived = changes['ar'] != null;
+    if (changes.containsKey('tr')) item.trashed = changes['tr'] as int?;
+    if (changes.containsKey('n')) item.name = changes['n'] as String;
+    if (changes.containsKey('p')) {
+      item.path = changes['p'] as String;
+      item.folderId = changes['fid'] as String?;
+    }
+  }
+
+  Future<String?> _ask(String title, String initial) => showDialog<String>(
+        context: context,
+        builder: (ctx) {
+          final text = TextEditingController(text: initial);
+          return AlertDialog(
+            title: Text(title),
+            content: TextField(controller: text, autofocus: true),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, text.text.trim()), child: const Text('Save')),
+            ],
+          );
+        },
+      );
+
+  Future<void> _rename() async {
+    final item = _chosen.first;
+    final name = await _ask('Rename file', item.name);
+    if (name == null || name.isEmpty || name == item.name) return;
+    if (name.contains('/')) {
+      toast('A name cannot contain "/"');
+      return;
+    }
+    await _each('Renaming', (i) => _setMark(i, {'n': name}));
+  }
+
+  /// Moves the selection to an existing folder, or to a new one typed by the user.
+  Future<void> _move() async {
+    final folders = _drive.byId.values.where(_visible).map((i) => i.folder).where((f) => f.isNotEmpty).toSet().toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    var target = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(title: const Text('Move to'), children: [
+        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, '+'), child: const Text('➕ New folder…')),
+        for (final f in folders) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, f), child: Text(f)),
+      ]),
+    );
+    if (target == '+') {
+      final name = await _ask('New folder name', '');
+      target = name == null ? null : _trim(name);
+    }
+    if (target == null || target.isEmpty || !mounted) return;
+    final path = target;
+    if (_drive.privatePaths.any((p) => path == p || path.startsWith('$p/'))) {
+      toast('That is a hidden or trashed folder');
+      return;
+    }
+    String? folderId;
+    for (final id in _drive.folders.keys) {
+      if (!_private(id) && _pathOf(id) == path) folderId = id;
+    }
+    await _each('Moving', (i) => _setMark(i, {'p': path, 'fid': folderId}));
   }
 
   List<_Item> get _chosen => [for (final id in selected) if (_drive.byId[id] != null) _drive.byId[id]!];
@@ -511,7 +567,7 @@ class _DriveHomeState extends State<DriveHome> {
     }
   }
 
-  Future<void> _mark(String key, Object? value) => _each('Updating', (item) => _setMark(item, key, value));
+  Future<void> _mark(String key, Object? value) => _each('Updating', (item) => _setMark(item, {key: value}));
 
   Future<void> _trashSelected() async {
     final ok = await showDialog<bool>(
@@ -578,9 +634,17 @@ class _DriveHomeState extends State<DriveHome> {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'phone' ? _downloadSelected() : _mark(v, true),
+          onSelected: (v) => v == 'phone'
+              ? _downloadSelected()
+              : v == 'rename'
+                  ? _rename()
+                  : v == 'move'
+                      ? _move()
+                      : _mark(v, true),
           itemBuilder: (_) => [
             const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
+            if (view.isEmpty && selected.length == 1) const PopupMenuItem(value: 'rename', child: Text('Rename')),
+            if (view.isEmpty) const PopupMenuItem(value: 'move', child: Text('Move to folder')),
             if (view.isEmpty) const PopupMenuItem(value: 'ar', child: Text('Archive')),
             if (view.isEmpty) const PopupMenuItem(value: 'hd', child: Text('Hide')),
           ],
