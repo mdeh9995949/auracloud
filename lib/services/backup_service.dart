@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
+import 'drive_upload.dart';
 import 'memory_service.dart';
 import 'telegram_cloud.dart';
 
@@ -124,30 +125,26 @@ class BackupService {
       if (on.isEmpty) return 0;
       final done = (p.getStringList(_kDone) ?? const []).toSet();
 
-      // Each album gets a folder of its own name. "Recent" (all photos) is handled last, so
-      // only items that are in no other enabled album end up in "Backups".
-      final chosen = [for (final a in await albums()) if (on.contains(a.id)) a];
-      final ordered = [...chosen.where((a) => !a.isAll), ...chosen.where((a) => a.isAll)];
+      // Only what is not in the channel yet. The folder is the phone folder, e.g. DCIM/Screenshots.
+      final index = await DriveIndex.load();
+      if (index == null) {
+        throw StateError('Open the AuraCloud main page and wait until it has finished reading, then try again.');
+      }
       final todo = <String, AssetEntity>{};
-      final folderName = <String, String>{}; // asset id -> cloud folder
       outer:
-      for (final a in ordered) {
-        final target = a.isAll || a.name.trim().isEmpty ? kBackupsFolder : a.name.trim();
+      for (final a in await albums()) {
+        if (!on.contains(a.id)) continue;
         for (var page = 0;; page++) {
           if (_cancel) break outer;
           final batch = await a.getAssetListPaged(page: page, size: 200);
           if (batch.isEmpty) break;
           for (final e in batch) {
-            if (!done.contains(e.id) && !todo.containsKey(e.id)) {
-              todo[e.id] = e;
-              folderName[e.id] = target;
-            }
+            if (!done.contains(e.id)) todo[e.id] = e;
             if (limit != null && todo.length >= limit) break outer;
           }
         }
       }
 
-      final folders = <String, CloudFolder>{};
       final list = todo.values.toList();
       total = list.length;
       for (final a in list) {
@@ -156,17 +153,38 @@ class BackupService {
           await Future<void>.delayed(const Duration(milliseconds: 300));
         }
         if (_cancel) break;
-        current = a.title ?? 'file';
-        report();
         try {
-          final f = await a.originFile;
-          if (f == null) throw StateError('The file could not be read from the phone');
-          final target = folderName[a.id]!;
-          final folder = folders[target] ??= await cloud.ensureFolder(target, colorIdx: folders.length);
-          await cloud.upload(f, folder, name: a.title ?? f.uri.pathSegments.last);
-          done.add(a.id);
+          final title = await a.titleAsync;
+          current = title.isEmpty ? 'file' : title;
+          report();
+          final changed = a.modifiedDateTime.millisecondsSinceEpoch;
+          if (index.has(title, modified: changed)) {
+            done.add(a.id); // already in the channel
+          } else {
+            final f = await a.originFile;
+            if (f == null) throw StateError('The file could not be read from the phone');
+            final name = title.isEmpty ? f.uri.pathSegments.last : title;
+            if (index.has(name, size: await f.length())) {
+              done.add(a.id);
+            } else {
+              final path = (a.relativePath ?? '')
+                  .replaceFirst('/storage/emulated/0/', '')
+                  .split('/')
+                  .where((s) => s.isNotEmpty)
+                  .join('/');
+              await uploadToDrive(cloud, index, f,
+                  name: name,
+                  folderPath: path.isEmpty ? kBackupsFolder : path,
+                  created: a.createDateTime,
+                  modified: a.modifiedDateTime,
+                  width: a.width,
+                  height: a.height,
+                  durationMs: a.duration * 1000);
+              done.add(a.id);
+              uploaded++;
+            }
+          }
           await p.setStringList(_kDone, done.toList());
-          uploaded++;
           inRow = 0;
         } catch (e) {
           debugPrint('Backup skipped ${a.id}: $e');
