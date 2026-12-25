@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
+import '../services/drive_upload.dart';
 import 'common.dart';
 import 'video_screen.dart';
 
@@ -41,6 +43,7 @@ class _Drive {
   final folders = <String, Map<String, dynamic>>{};
   final overrides = <int, String>{};
   final privatePaths = <String>{};
+  final skipped = <List<Object>>[]; // [name, size, modified] of trashed or hidden files
   int? chatId;
   int oldest = 0, newest = 0, locked = 0;
   bool finished = false, restored = false;
@@ -49,7 +52,7 @@ class _Drive {
 
   Future<void> save() async {
     final data = jsonEncode({
-      'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
+      'ver': 2, 'skipped': skipped, 'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
       'folders': folders.values.toList(),
       'co': [for (final e in overrides.entries) {'m': e.key, 'c': e.value}],
       'items': [for (final i in byId.values) i.toJson()],
@@ -65,6 +68,8 @@ class _Drive {
     restored = true;
     try {
       final j = jsonDecode(await (await _file).readAsString()) as Map<String, dynamic>;
+      if (j['ver'] != 2) return; // an older list: read the channel once more
+      skipped.addAll([for (final s in j['skipped'] as List) (s as List).cast<Object>()]);
       setFolders(j['folders'] as List, j['co'] as List);
       for (final i in j['items'] as List) {
         final item = _Item.fromJson(i as Map<String, dynamic>);
@@ -352,6 +357,7 @@ class _DriveHomeState extends State<DriveHome> {
       // Keep the newest copy of a file.
       if (known != null && known.messages[0]! >= messageId) return;
       if (_marked(meta)) {
+        _drive.skipped.add([meta['n'] as String, meta['s'] as int? ?? 0, meta['mt'] as int? ?? 0]);
         _drive.byId.remove(id);
         return;
       }
@@ -369,6 +375,31 @@ class _DriveHomeState extends State<DriveHome> {
       ..restored = true;
     _media.clear();
     _thumbs.clear();
+    await _sync();
+  }
+
+  String? uploading; // progress text
+
+  Future<void> _upload() async {
+    final picked = await FilePicker.platform.pickFiles(allowMultiple: true);
+    if (picked == null || !mounted) return;
+    final target = folder;
+    var uploaded = 0;
+    setState(() => uploading = 'Preparing…');
+    try {
+      final index = await DriveIndex.load();
+      if (index == null) throw StateError('Wait until the list has finished loading, then try again.');
+      final files = picked.files.where((f) => f.path != null).toList();
+      for (var i = 0; i < files.length; i++) {
+        if (mounted) setState(() => uploading = 'Uploading ${i + 1} of ${files.length}: ${files[i].name}');
+        await uploadToDrive(cloud, index, File(files[i].path!), name: files[i].name, folderPath: target);
+        uploaded++;
+      }
+      toast('Uploaded $uploaded file${uploaded == 1 ? '' : 's'}');
+    } catch (e) {
+      toast('Upload failed after $uploaded: $e');
+    }
+    if (mounted) setState(() => uploading = null);
     await _sync();
   }
 
@@ -524,8 +555,13 @@ class _DriveHomeState extends State<DriveHome> {
             ),
           ],
         ),
+        floatingActionButton: tab == 0 && !favoritesOnly
+            ? FloatingActionButton(onPressed: uploading == null ? _upload : null, child: const Icon(Icons.upload_file))
+            : null,
         body: Column(children: [
-          if (loading) const LinearProgressIndicator(),
+          if (loading || uploading != null) const LinearProgressIndicator(),
+          if (uploading != null)
+            Padding(padding: const EdgeInsets.all(8), child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
           Padding(
             padding: const EdgeInsets.all(8),
             child: Text(error ??
