@@ -377,7 +377,18 @@ class TelegramCloud {
   }
 
   /// Uploads [f] into [folder]; files above [partSize] are split into parts automatically.
-  Future<void> upload(File f, CloudFolder folder, {String? name, void Function(double)? onProgress}) =>
+  Future<void> upload(File f, CloudFolder folder, {String? name, void Function(double)? onProgress}) async {
+    final title = name ?? f.uri.pathSegments.last;
+    try {
+      await _upload(f, folder, name: name, onProgress: onProgress);
+      await logTransfer('upload', title, folder.name);
+    } catch (e) {
+      await logTransfer('upload', title, folder.name, error: '$e');
+      rethrow;
+    }
+  }
+
+  Future<void> _upload(File f, CloudFolder folder, {String? name, void Function(double)? onProgress}) =>
       _track(() async {
         await ensureOpen();
         final fname = name ?? f.uri.pathSegments.last;
@@ -540,4 +551,20 @@ class TelegramCloud {
     });
     return (r['size'] as num?)?.toInt() ?? 0;
   }
+}
+
+// ---- transfer history, kept on this phone -------------------------------------------------
+const kTransferLog = 'transfer_log';
+
+/// Remembers the latest 200 transfers. Never throws: history must not break a transfer.
+Future<void> logTransfer(String type, String name, String where, {String? error}) async {
+  try {
+    final p = await SharedPreferences.getInstance();
+    await p.reload(); // the background task writes here too
+    final log = [
+      jsonEncode({'t': DateTime.now().millisecondsSinceEpoch, 'type': type, 'name': name, 'where': where, 'error': error}),
+      ...?p.getStringList(kTransferLog),
+    ];
+    await p.setStringList(kTransferLog, log.take(200).toList());
+  } catch (_) {}
 }
