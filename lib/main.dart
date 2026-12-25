@@ -19,6 +19,7 @@ import 'ui/faces_screen.dart';
 import 'ui/favorites.dart';
 import 'ui/gallery_screen.dart';
 import 'ui/offline.dart';
+import 'ui/teledrive.dart';
 
 final cloud = TelegramCloud();
 const _secure = FlutterSecureStorage();
@@ -1233,6 +1234,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           const Divider(),
+          ListTile(leading: const Icon(Icons.folder_shared_outlined), title: const Text('TeleDrive files'), subtitle: const Text('View only. Nothing there is changed.'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TeleDriveScreen()))),
           ListTile(leading: const Icon(Icons.swap_vert), title: const Text('Transfer history'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
           ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
           ListTile(leading: const Icon(Icons.archive_outlined), title: const Text('Archive'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('archive', 'Archive')))),
