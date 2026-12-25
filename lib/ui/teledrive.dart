@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
 import 'common.dart';
+import 'video_screen.dart';
 
 // The main page: a read-only view of the storage channel (TeleDrive's format). Nothing here sends, edits or deletes messages.
 //
@@ -395,6 +396,9 @@ class _DriveHomeState extends State<DriveHome> {
       } else if (item.mime.startsWith('image/')) {
         if (!mounted) return;
         await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(file, item.name)));
+      } else if (item.mime.startsWith('video/')) {
+        if (!mounted) return;
+        await Navigator.of(context).push(MaterialPageRoute(builder: (_) => VideoScreen(file, item.name)));
       } else {
         final r = await OpenFilex.open(file.path, type: item.mime.isEmpty ? null : item.mime);
         if (r.type != ResultType.done) toast('Cannot open: ${r.message}');
