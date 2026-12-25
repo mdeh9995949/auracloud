@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
@@ -11,6 +12,7 @@ import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareL
 import '../services/drive_upload.dart';
 import '../services/security_service.dart';
 import 'common.dart';
+import 'offline.dart';
 import 'video_screen.dart';
 
 // The main page: the storage channel (TeleDrive's format). It adds files and changes the marks in
@@ -151,7 +153,9 @@ Future<String> _download(int fileId) async {
   final r = await cloud.td.call(
       {'@type': 'downloadFile', 'file_id': fileId, 'priority': 16, 'offset': 0, 'limit': 0, 'synchronous': true});
   final path = r['local']?['path'] as String?;
-  if (path == null || path.isEmpty) throw StateError('Download failed');
+  if (path == null || path.isEmpty || r['local']?['is_downloading_completed'] != true) {
+    throw StateError('Download not finished');
+  }
   return path;
 }
 
@@ -634,7 +638,9 @@ class _DriveHomeState extends State<DriveHome> {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'phone'
+          onSelected: (v) => v == 'offline'
+              ? _offlineSelected()
+              : v == 'phone'
               ? _downloadSelected()
               : v == 'rename'
                   ? _rename()
@@ -643,6 +649,7 @@ class _DriveHomeState extends State<DriveHome> {
                       : _mark(v, true),
           itemBuilder: (_) => [
             const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
+            const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
             if (view.isEmpty && selected.length == 1) const PopupMenuItem(value: 'rename', child: Text('Rename')),
             if (view.isEmpty) const PopupMenuItem(value: 'move', child: Text('Move to folder')),
             if (view.isEmpty) const PopupMenuItem(value: 'ar', child: Text('Archive')),
@@ -677,6 +684,8 @@ class _DriveHomeState extends State<DriveHome> {
   }
 
   Future<File> _fetch(_Item item) async {
+    final saved = await offlineCopy(item.id);
+    if (saved != null) return saved;
     if (!item.complete) throw StateError('Not all parts have been found yet');
     if (item.parts == 1) return File(await _download((await _lookup(item.messages[0]!)).file));
     final out = File('${(await getTemporaryDirectory()).path}/part_${item.id}_${item.name.replaceAll('/', '_')}');
@@ -691,10 +700,87 @@ class _DriveHomeState extends State<DriveHome> {
     return out;
   }
 
-  Future<void> _open(_Item item, {bool share = false}) async {
-    toast('Downloading ${item.name}…');
+  /// [_fetch] behind a dialog that shows how much has arrived, with Cancel.
+  Future<File?> _fetchShowingProgress(_Item item) async {
+    final saved = await offlineCopy(item.id);
+    if (saved != null) return saved;
+    if (!mounted) return null;
+    final progress = ValueNotifier<double>(0);
+    final nav = Navigator.of(context, rootNavigator: true);
+    var cancelled = false, open = true;
+    int? current;
+
+    final timer = Timer.periodic(const Duration(milliseconds: 700), (_) async {
+      try {
+        var have = 0;
+        for (var i = 0; i < item.parts && item.messages[i] != null; i++) {
+          final id = (await _lookup(item.messages[i]!)).file;
+          final f = await cloud.td.call({'@type': 'getFile', 'file_id': id});
+          have += f['local']?['downloaded_size'] as int? ?? 0;
+          if (f['local']?['is_downloading_active'] == true) current = id;
+        }
+        if (open && item.size > 0) progress.value = (have / item.size).clamp(0.0, 1.0);
+      } catch (_) {} // only the progress display
+    });
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text(item.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+          content: ValueListenableBuilder(
+            valueListenable: progress,
+            builder: (_, value, __) => Column(mainAxisSize: MainAxisSize.min, children: [
+              LinearProgressIndicator(value: value > 0 ? value : null),
+              const SizedBox(height: 12),
+              Text('${(value * 100).round()}% of ${mb(item.size)}'),
+            ]),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                cancelled = true;
+                open = false;
+                nav.pop();
+                final id = current;
+                if (id != null) {
+                  try {
+                    await cloud.td.call({'@type': 'cancelDownloadFile', 'file_id': id, 'only_if_pending': false});
+                  } catch (_) {}
+                }
+              },
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+
     try {
       final file = await _fetch(item);
+      return cancelled ? null : file;
+    } catch (e) {
+      if (!cancelled) rethrow;
+      return null;
+    } finally {
+      timer.cancel();
+      if (open) {
+        open = false;
+        nav.pop();
+      }
+    }
+  }
+
+  Future<void> _offlineSelected() => _each('Saving', (item) async {
+        await saveOffline(item.id, item.name, item.size, await _fetch(item));
+      });
+
+  Future<void> _open(_Item item, {bool share = false}) async {
+    try {
+      final file = await _fetchShowingProgress(item);
+      if (file == null) return;
       if (share) {
         await shareLocalFile(file, item.name);
       } else if (item.mime.startsWith('image/')) {
@@ -856,6 +942,8 @@ class _DriveHomeState extends State<DriveHome> {
               onSelected: (v) {
                 if (v == 'ar' || v == 'tr') {
                   _show(v);
+                } else if (v == 'offline') {
+                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()));
                 } else if (v == 'hd') {
                   _openHidden();
                 } else if (v == 'all') {
@@ -868,6 +956,7 @@ class _DriveHomeState extends State<DriveHome> {
                 PopupMenuItem(value: 'ar', child: Text('Archive')),
                 PopupMenuItem(value: 'hd', child: Text('Hidden')),
                 PopupMenuItem(value: 'tr', child: Text('Trash')),
+                PopupMenuItem(value: 'offline', child: Text('Offline files')),
                 PopupMenuItem(value: 'settings', child: Text('Settings')),
                 PopupMenuItem(value: 'all', child: Text('Read everything again')),
               ],

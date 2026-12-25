@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, cloud, fileIcon;
 import '../services/telegram_cloud.dart';
 import 'common.dart';
+import 'video_screen.dart';
 
 const _kOffline = 'offline_files'; // JSON: message id -> {name, size, path}
 
@@ -18,25 +19,30 @@ Future<Map<String, dynamic>> _index() async {
 Future<void> _save(Map<String, dynamic> index) async =>
     (await SharedPreferences.getInstance()).setString(_kOffline, jsonEncode(index));
 
-/// The saved copy of [f], or null if it is not available offline.
-Future<File?> offlineFile(CloudFile f) async {
-  final entry = (await _index())['${f.messageIds.first}'];
+/// The saved copy kept under [key], or null.
+Future<File?> offlineCopy(String key) async {
+  final entry = (await _index())[key];
   if (entry == null) return null;
   final file = File(entry['path'] as String);
   return await file.exists() ? file : null;
 }
 
-/// Downloads [f] into app storage, which "Clear cache" does not touch.
+/// Copies [source] into app storage, which "Clear cache" does not touch.
+Future<void> saveOffline(String key, String name, int size, File source) async {
+  final base = (await getApplicationDocumentsDirectory()).path;
+  final dir = await Directory('$base/offline/$key').create(recursive: true);
+  final copy = await source.copy('${dir.path}/${name.replaceAll('/', '_')}');
+  final index = await _index();
+  index[key] = {'name': name, 'size': size, 'path': copy.path};
+  await _save(index);
+}
+
+Future<File?> offlineFile(CloudFile f) => offlineCopy('${f.messageIds.first}');
+
 Future<void> makeOffline(CloudFile f) async {
   try {
     toast('Saving ${f.name}…');
-    final source = await cloud.download(f);
-    final base = (await getApplicationDocumentsDirectory()).path;
-    final dir = await Directory('$base/offline/${f.messageIds.first}').create(recursive: true);
-    final copy = await source.copy('${dir.path}/${f.name.replaceAll('/', '_')}');
-    final index = await _index();
-    index['${f.messageIds.first}'] = {'name': f.name, 'size': f.size, 'path': copy.path};
-    await _save(index);
+    await saveOffline('${f.messageIds.first}', f.name, f.size, await cloud.download(f));
     toast('Available offline: ${f.name}');
   } catch (e) {
     toast('Could not save: $e');
@@ -69,6 +75,9 @@ class _OfflineScreenState extends State<OfflineScreen> {
     if (const {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'}.contains(ext)) {
       if (!mounted) return;
       await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(File(path), name)));
+    } else if (const {'mp4', 'mkv', 'mov', 'webm', '3gp'}.contains(ext)) {
+      if (!mounted) return;
+      await Navigator.of(context).push(MaterialPageRoute(builder: (_) => VideoScreen(File(path), name)));
     } else {
       final r = await OpenFilex.open(path);
       if (r.type != ResultType.done) toast('Cannot open $name: ${r.message}');
@@ -95,7 +104,7 @@ class _OfflineScreenState extends State<OfflineScreen> {
       body: entries == null
           ? const Center(child: CircularProgressIndicator())
           : entries.isEmpty
-              ? const Center(child: Padding(padding: EdgeInsets.all(32), child: Text('Nothing saved yet. Long-press a file in a folder to save it.')))
+              ? const Center(child: Padding(padding: EdgeInsets.all(32), child: Text('Nothing saved yet. Long-press a file, then choose Save for offline.')))
               : ListView(children: [
                   for (final e in entries)
                     ListTile(
