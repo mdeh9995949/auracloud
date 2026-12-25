@@ -4,13 +4,17 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
 import '../services/drive_upload.dart';
+import '../services/security_service.dart';
 import 'common.dart';
 import 'video_screen.dart';
 
-// The main page: a read-only view of the storage channel (TeleDrive's format). Nothing here sends, edits or deletes messages.
+// The main page: the storage channel (TeleDrive's format). It adds files and changes the marks in
+// captions (favorite, archive, hidden, trash), which can all be undone. It never deletes messages.
 //
 // Caption: "td1:" + JSON. n name, p folder path, fid folder id, m mime, s size, mt modified,
 // hd hidden, ar archived, fv favorite, tr trashed, e encrypted, pc/pi split parts.
@@ -20,10 +24,13 @@ class _Item {
   final String id, name, path, mime;
   final String? folderId;
   final int size, modified, parts;
-  final bool favorite;
+  bool favorite, hidden, archived;
+  int? trashed;
   final Map<int, int> messages; // part index -> message id
   _Item(this.id, this.name, this.path, this.folderId, this.mime, this.size, this.modified, this.parts,
-      this.favorite, this.messages);
+      this.favorite, this.messages, {this.hidden = false, this.archived = false, this.trashed});
+  /// The one place the file is listed: '' (normal), 'ar', 'hd' or 'tr'.
+  String get box => trashed != null ? 'tr' : hidden ? 'hd' : archived ? 'ar' : '';
   bool get complete => messages.length >= parts;
   bool get isMedia => mime.startsWith('image/') || mime.startsWith('video/');
   /// The folder's current name if it is known, else the path stored with the file.
@@ -31,10 +38,11 @@ class _Item {
 
   Map<String, dynamic> toJson() => {
         'i': id, 'n': name, 'p': path, 'f': folderId, 'm': mime, 's': size, 't': modified, 'c': parts,
-        'v': favorite, 'x': {for (final e in messages.entries) '${e.key}': e.value},
+        'v': favorite, 'hd': hidden, 'ar': archived, 'tr': trashed, 'x': {for (final e in messages.entries) '${e.key}': e.value},
       };
   static _Item fromJson(Map<String, dynamic> j) => _Item(j['i'], j['n'], j['p'], j['f'], j['m'], j['s'], j['t'], j['c'],
-      j['v'], {for (final e in (j['x'] as Map).entries) int.parse(e.key as String): e.value as int});
+      j['v'], {for (final e in (j['x'] as Map).entries) int.parse(e.key as String): e.value as int},
+      hidden: j['hd'] ?? false, archived: j['ar'] ?? false, trashed: j['tr']);
 }
 
 class _Drive {
@@ -52,7 +60,7 @@ class _Drive {
 
   Future<void> save() async {
     final data = jsonEncode({
-      'ver': 2, 'skipped': skipped, 'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
+      'ver': 2, 'marks': 1, 'skipped': skipped, 'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
       'folders': folders.values.toList(),
       'co': [for (final e in overrides.entries) {'m': e.key, 'c': e.value}],
       'items': [for (final i in byId.values) i.toJson()],
@@ -68,7 +76,7 @@ class _Drive {
     restored = true;
     try {
       final j = jsonDecode(await (await _file).readAsString()) as Map<String, dynamic>;
-      if (j['ver'] != 2) return; // an older list: read the channel once more
+      if (j['ver'] != 2 || j['marks'] != 1) return; // an older list: read the channel once more
       skipped.addAll([for (final s in j['skipped'] as List) (s as List).cast<Object>()]);
       setFolders(j['folders'] as List, j['co'] as List);
       for (final i in j['items'] as List) {
@@ -356,14 +364,10 @@ class _DriveHomeState extends State<DriveHome> {
       }
       // Keep the newest copy of a file.
       if (known != null && known.messages[0]! >= messageId) return;
-      if (_marked(meta)) {
-        _drive.skipped.add([meta['n'] as String, meta['s'] as int? ?? 0, meta['mt'] as int? ?? 0]);
-        _drive.byId.remove(id);
-        return;
-      }
       _drive.byId[id] = _Item(id, meta['n'] as String, _trim(meta['p'] as String? ?? ''), meta['fid'] as String?,
           meta['m'] as String? ?? '', meta['s'] as int? ?? 0, meta['mt'] as int? ?? 0, parts, meta['fv'] == true,
-          {...?known?.messages, ...?_drive.waitingParts.remove(id), 0: messageId});
+          {...?known?.messages, ...?_drive.waitingParts.remove(id), 0: messageId},
+          hidden: meta['hd'] == true, archived: meta['ar'] == true, trashed: meta['tr'] as int?);
     } catch (_) {} // not a caption this app understands
   }
 
@@ -379,6 +383,182 @@ class _DriveHomeState extends State<DriveHome> {
   }
 
   String? uploading; // progress text
+  String view = ''; // '', 'ar', 'hd' or 'tr'
+  final selected = <String>{}; // item ids
+
+  void _toggle(_Item item) {
+    if (uploading != null) return;
+    setState(() => selected.contains(item.id) ? selected.remove(item.id) : selected.add(item.id));
+  }
+
+  void _show(String box) => setState(() {
+        view = box;
+        tab = 0;
+        folder = '';
+        favoritesOnly = false;
+        selected.clear();
+      });
+
+  Future<void> _openHidden() async {
+    if (await hasPin()) {
+      if (!mounted) return;
+      final pin = TextEditingController();
+      final entered = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Enter PIN'),
+          content: TextField(controller: pin, autofocus: true, obscureText: true, keyboardType: TextInputType.number),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, pin.text), child: const Text('Open')),
+          ],
+        ),
+      );
+      if (entered == null) return;
+      final result = await verifyPin(entered);
+      if (result != PinResult.ok) {
+        toast(result == PinResult.locked ? 'Too many tries. Wait a little.' : 'Wrong PIN');
+        return;
+      }
+    }
+    if (mounted) _show('hd');
+  }
+
+  /// Changes one mark in the file's caption and keeps everything else in it.
+  Future<void> _setMark(_Item item, String key, Object? value) async {
+    final messageId = item.messages[0]!;
+    if (_drive.overrides.containsKey(messageId)) throw StateError('${item.name} cannot be changed yet');
+    final message = await cloud.td.call({'@type': 'getMessage', 'chat_id': _drive.chatId, 'message_id': messageId});
+    final caption = message['content']?['caption']?['text'] as String? ?? '';
+    if (!caption.startsWith('td1:')) throw StateError('${item.name} cannot be changed');
+    final meta = jsonDecode(caption.substring(4)) as Map<String, dynamic>;
+    if (meta['id'] != item.id) throw StateError('${item.name} does not match its message');
+    if (value == null) {
+      meta.remove(key);
+    } else {
+      meta[key] = value;
+    }
+    await cloud.td.call({
+      '@type': 'editMessageCaption',
+      'chat_id': _drive.chatId,
+      'message_id': messageId,
+      'caption': {'@type': 'formattedText', 'text': 'td1:${jsonEncode(meta)}'},
+    });
+    if (key == 'fv') item.favorite = value != null;
+    if (key == 'hd') item.hidden = value != null;
+    if (key == 'ar') item.archived = value != null;
+    if (key == 'tr') item.trashed = value as int?;
+  }
+
+  List<_Item> get _chosen => [for (final id in selected) if (_drive.byId[id] != null) _drive.byId[id]!];
+
+  /// Runs [job] on each selected file, showing progress.
+  Future<void> _each(String doing, Future<void> Function(_Item) job) async {
+    final list = _chosen;
+    if (list.length > 50) {
+      toast('Select up to 50 files at once.');
+      return;
+    }
+    var done = 0;
+    try {
+      await cloud.ensureOpen();
+      for (final item in list) {
+        if (mounted) setState(() => uploading = '$doing ${done + 1} of ${list.length}…');
+        await job(item);
+        done++;
+      }
+      toast('Done: $done file${done == 1 ? '' : 's'}');
+    } catch (e) {
+      toast('Stopped after $done: $e');
+    }
+    try {
+      await _drive.save();
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        uploading = null;
+        selected.clear();
+      });
+    }
+  }
+
+  Future<void> _mark(String key, Object? value) => _each('Updating', (item) => _setMark(item, key, value));
+
+  Future<void> _trashSelected() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Move ${selected.length} to Trash?'),
+        content: const Text('You can restore them from the Trash. Nothing is deleted from the channel.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Move to Trash')),
+        ],
+      ),
+    );
+    if (ok == true) await _mark('tr', DateTime.now().millisecondsSinceEpoch);
+  }
+
+  Future<void> _shareSelected() async {
+    final copies = <XFile>[];
+    final root = '${(await getTemporaryDirectory()).path}/aura_share/${DateTime.now().millisecondsSinceEpoch}';
+    await _each('Preparing', (item) async {
+      final file = await _fetch(item);
+      final dir = await Directory('$root/${copies.length}').create(recursive: true);
+      copies.add(XFile((await file.copy('${dir.path}/${item.name.replaceAll('/', '_')}')).path));
+    });
+    if (copies.isNotEmpty) await Share.shareXFiles(copies);
+  }
+
+  Future<void> _downloadSelected() async {
+    if (!(await PhotoManager.requestPermissionExtend()).hasAccess) {
+      toast('Photo access is off');
+      return;
+    }
+    await _each('Downloading', (item) async {
+      if (!item.isMedia) throw StateError('${item.name} is not a photo or video');
+      final file = await _fetch(item);
+      final AssetEntity? asset = item.mime.startsWith('image/')
+          ? await PhotoManager.editor.saveImageWithPath(file.path, title: item.name, relativePath: 'Pictures/AuraCloud')
+          : await PhotoManager.editor.saveVideo(file, title: item.name, relativePath: 'Movies/AuraCloud');
+      if (asset == null) throw StateError('The phone did not accept ${item.name}');
+      // Already in the cloud, so backup must not send it again.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      await prefs.setStringList('backed_up_ids', {...?prefs.getStringList('backed_up_ids'), asset.id}.toList());
+    });
+  }
+
+  PreferredSizeWidget _selectionBar() {
+    final idle = uploading == null;
+    final allFavorite = _chosen.every((i) => i.favorite);
+    return AppBar(
+      leading: IconButton(icon: const Icon(Icons.close), onPressed: idle ? () => setState(selected.clear) : null),
+      title: Text('${selected.length}'),
+      actions: [
+        if (view.isEmpty)
+          IconButton(
+            icon: Icon(allFavorite ? Icons.star : Icons.star_border),
+            tooltip: 'Favorite',
+            onPressed: idle ? () => _mark('fv', allFavorite ? null : true) : null,
+          )
+        else
+          IconButton(icon: const Icon(Icons.restore), tooltip: 'Restore', onPressed: idle ? () => _mark(view, null) : null),
+        IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: idle ? _shareSelected : null),
+        if (view != 'tr')
+          IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
+        PopupMenuButton<String>(
+          enabled: idle,
+          onSelected: (v) => v == 'phone' ? _downloadSelected() : _mark(v, true),
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
+            if (view.isEmpty) const PopupMenuItem(value: 'ar', child: Text('Archive')),
+            if (view.isEmpty) const PopupMenuItem(value: 'hd', child: Text('Hide')),
+          ],
+        ),
+      ],
+    );
+  }
 
   Future<void> _upload() async {
     final picked = await FilePicker.platform.pickFiles(allowMultiple: true);
@@ -454,7 +634,9 @@ class _DriveHomeState extends State<DriveHome> {
     final files = <_Item>[];
     final prefix = folder.isEmpty ? '' : '$folder/';
     for (final item in all) {
-      if (favoritesOnly) {
+      if (view.isNotEmpty) {
+        files.add(item); // Archive, Hidden and Trash are plain lists
+      } else if (favoritesOnly) {
         if (item.favorite) files.add(item);
       } else if (item.folder == folder) {
         files.add(item);
@@ -480,8 +662,12 @@ class _DriveHomeState extends State<DriveHome> {
             leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
             title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text(mb(item.size)),
-            trailing: IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
-            onTap: () => _open(item),
+            selected: selected.contains(item.id),
+            trailing: selected.contains(item.id)
+                ? const Icon(Icons.check_circle)
+                : IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
+            onTap: () => selected.isEmpty ? _open(item) : _toggle(item),
+            onLongPress: () => _toggle(item),
           );
         }),
       ),
@@ -507,11 +693,17 @@ class _DriveHomeState extends State<DriveHome> {
           delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) {
             final item = day.value[i];
             return GestureDetector(
-              onTap: () => _open(item),
+              onTap: () => selected.isEmpty ? _open(item) : _toggle(item),
+              onLongPress: () => _toggle(item),
               child: Stack(fit: StackFit.expand, children: [
                 ColoredBox(color: Colors.white10, child: _thumbView(item)),
                 if (item.mime.startsWith('video/'))
                   const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
+                if (selected.contains(item.id))
+                  const ColoredBox(
+                    color: Colors.black45,
+                    child: Align(alignment: Alignment.topRight, child: Icon(Icons.check_circle, color: Colors.white)),
+                  ),
               ]),
             );
           }),
@@ -522,19 +714,29 @@ class _DriveHomeState extends State<DriveHome> {
 
   @override
   Widget build(BuildContext context) {
-    final all = _drive.byId.values.where(_visible).toList()..sort((a, b) => b.modified.compareTo(a.modified));
+    final all = _drive.byId.values.where((i) => i.box == view && _visible(i)).toList()
+      ..sort((a, b) => b.modified.compareTo(a.modified));
     final total = all.fold<int>(0, (sum, i) => sum + i.size);
     final atRoot = folder.isEmpty || tab == 1;
+    final viewName = const {'ar': 'Archive', 'hd': 'Hidden', 'tr': 'Trash'}[view];
     return PopScope(
-      canPop: atRoot,
+      canPop: atRoot && view.isEmpty && selected.isEmpty,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) setState(() => folder = folder.contains('/') ? folder.substring(0, folder.lastIndexOf('/')) : '');
+        if (didPop) return;
+        if (selected.isNotEmpty) {
+          if (uploading == null) setState(selected.clear);
+        } else if (view.isNotEmpty) {
+          _show('');
+        } else {
+          setState(() => folder = folder.contains('/') ? folder.substring(0, folder.lastIndexOf('/')) : '');
+        }
       },
       child: Scaffold(
-        appBar: AppBar(
-          title: Text(favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last),
+        appBar: selected.isNotEmpty ? _selectionBar() : AppBar(
+          leading: view.isEmpty ? null : IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => _show('')),
+          title: Text(viewName ?? (favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
           actions: [
-            if (tab == 0)
+            if (tab == 0 && view.isEmpty)
               IconButton(
                 icon: Icon(favoritesOnly ? Icons.star : Icons.star_border),
                 tooltip: 'Favorites',
@@ -542,20 +744,27 @@ class _DriveHomeState extends State<DriveHome> {
               ),
             PopupMenuButton<String>(
               onSelected: (v) {
-                if (v == 'all') {
+                if (v == 'ar' || v == 'tr') {
+                  _show(v);
+                } else if (v == 'hd') {
+                  _openHidden();
+                } else if (v == 'all') {
                   if (!loading) _readAgain();
                 } else {
                   Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
                 }
               },
               itemBuilder: (_) => const [
+                PopupMenuItem(value: 'ar', child: Text('Archive')),
+                PopupMenuItem(value: 'hd', child: Text('Hidden')),
+                PopupMenuItem(value: 'tr', child: Text('Trash')),
                 PopupMenuItem(value: 'settings', child: Text('Settings')),
                 PopupMenuItem(value: 'all', child: Text('Read everything again')),
               ],
             ),
           ],
         ),
-        floatingActionButton: tab == 0 && !favoritesOnly
+        floatingActionButton: tab == 0 && !favoritesOnly && view.isEmpty && selected.isEmpty
             ? FloatingActionButton(onPressed: uploading == null ? _upload : null, child: const Icon(Icons.upload_file))
             : null,
         body: Column(children: [
@@ -579,9 +788,12 @@ class _DriveHomeState extends State<DriveHome> {
             ),
           ),
         ]),
-        bottomNavigationBar: NavigationBar(
+        bottomNavigationBar: view.isNotEmpty ? null : NavigationBar(
           selectedIndex: tab,
-          onDestinationSelected: (i) => setState(() => tab = i),
+          onDestinationSelected: (i) => setState(() {
+            tab = i;
+            selected.clear();
+          }),
           destinations: const [
             NavigationDestination(icon: Icon(Icons.folder), label: 'Files'),
             NavigationDestination(icon: Icon(Icons.photo_library), label: 'Photos'),
