@@ -279,7 +279,7 @@ class _LoginScreenState extends State<LoginScreen> {
         await schedule();
         await requestNotificationPermission();
         if (!mounted) return;
-        Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const HomeScreen()));
+        Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const DriveHome()));
       } catch (e) {
         _entering = false;
         toast('Setup failed: $e');
@@ -1234,7 +1234,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           const Divider(),
-          ListTile(leading: const Icon(Icons.folder_shared_outlined), title: const Text('TeleDrive files'), subtitle: const Text('View only. Nothing there is changed.'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TeleDriveScreen()))),
+          ListTile(leading: const Icon(Icons.folder_shared_outlined), title: const Text('Old group files'), subtitle: const Text('Files saved before the channel'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HomeScreen()))),
           ListTile(leading: const Icon(Icons.swap_vert), title: const Text('Transfer history'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
           ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
           ListTile(leading: const Icon(Icons.archive_outlined), title: const Text('Archive'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const BoxScreen('archive', 'Archive')))),
