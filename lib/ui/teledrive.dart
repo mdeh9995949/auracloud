@@ -9,6 +9,7 @@ import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
+import '../services/backup_service.dart';
 import '../services/drive_upload.dart';
 import '../services/security_service.dart';
 import '../services/telegram_cloud.dart';
@@ -203,9 +204,22 @@ class _DriveHomeState extends State<DriveHome> {
   void initState() {
     super.initState();
     SharedPreferences.getInstance().then((p) {
-      if (mounted) setState(() => grid = p.getBool('drive_grid') ?? false);
+      if (!mounted) return;
+      setState(() {
+        grid = p.getBool('drive_grid') ?? false;
+        columns = p.getInt('drive_cols') ?? 3;
+        pins = (p.getStringList('drive_pins') ?? const []).toSet();
+      });
     });
+    backingUp = BackupService.status.value.running;
+    BackupService.status.addListener(_backupChanged);
     _sync();
+  }
+
+  @override
+  void dispose() {
+    BackupService.status.removeListener(_backupChanged);
+    super.dispose();
   }
 
   Future<bool> _isStorage(int chatId, {required bool marker}) async {
@@ -398,14 +412,76 @@ class _DriveHomeState extends State<DriveHome> {
   String? query; // null while the search box is closed
   String sortBy = 'new';
   String? kind, month; // filters: 'Videos', '12/2026'
-  bool duplicates = false;
+  bool duplicates = false, large = false, cancelUpload = false, backingUp = false;
+  Set<String> pins = {};
+  int columns = 3;
 
-  bool get filtered => kind != null || month != null || duplicates;
+  bool get filtered => kind != null || month != null || duplicates || large;
+
+  Future<void> _nextColumns() async {
+    setState(() => columns = columns >= 5 ? 2 : columns + 1);
+    await (await SharedPreferences.getInstance()).setInt('drive_cols', columns);
+  }
+
+  Future<void> _togglePin(String path) async {
+    final added = !pins.contains(path);
+    setState(() => added ? pins.add(path) : pins.remove(path));
+    toast(added ? 'Folder pinned to the top' : 'Folder unpinned');
+    await (await SharedPreferences.getInstance()).setStringList('drive_pins', pins.toList());
+  }
+
+  /// Re-reads the channel once a backup finishes, so the new files show up.
+  void _backupChanged() {
+    final running = BackupService.status.value.running;
+    if (backingUp && !running && mounted) _sync();
+    backingUp = running;
+  }
+
+  Future<void> _backupNow() async {
+    try {
+      await BackupService(cloud).run();
+      final b = BackupService.status.value;
+      if (!b.running) {
+        toast(b.total == 0
+            ? 'Nothing new to back up (check the albums in Settings)'
+            : 'Backup: ${b.uploaded} uploaded${b.failed == 0 ? '' : ', ${b.failed} failed'}');
+      }
+    } catch (e) {
+      toast('Backup failed: $e');
+    }
+  }
+
+  Widget _backupCard() => ValueListenableBuilder(
+        valueListenable: BackupService.status,
+        builder: (_, b, __) => !b.running
+            ? const SizedBox.shrink()
+            : Card(
+                margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    Text(b.paused
+                        ? 'Backup paused'
+                        : b.total == 0
+                            ? 'Looking for new files…'
+                            : 'Backing up ${b.done} of ${b.total}'),
+                    if (b.current.isNotEmpty) Text(b.current, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 8),
+                    LinearProgressIndicator(value: b.total == 0 ? null : b.done / b.total),
+                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                      TextButton(onPressed: BackupService.togglePause, child: Text(b.paused ? 'Resume' : 'Pause')),
+                      const TextButton(onPressed: BackupService.cancel, child: Text('Cancel')),
+                    ]),
+                  ]),
+                ),
+              ),
+      );
 
   void _clearFilters() => setState(() {
         kind = null;
         month = null;
         duplicates = false;
+        large = false;
         selected.clear();
       });
 
@@ -432,6 +508,7 @@ class _DriveHomeState extends State<DriveHome> {
     }
     if (kind != null) out = out.where((i) => _kindOf(i) == kind).toList();
     if (month != null) out = out.where((i) => _monthOf(i) == month).toList();
+    if (large) out = out.where((i) => i.size >= 50 * 1024 * 1024).toList()..sort((a, b) => b.size.compareTo(a.size));
     return out;
   }
 
@@ -912,12 +989,13 @@ class _DriveHomeState extends State<DriveHome> {
     if (picked == null || !mounted) return;
     final target = folder;
     var uploaded = 0;
+    cancelUpload = false;
     setState(() => uploading = 'Preparing…');
     try {
       final index = await DriveIndex.load();
       if (index == null) throw StateError('Wait until the list has finished loading, then try again.');
       final files = picked.files.where((f) => f.path != null).toList();
-      for (var i = 0; i < files.length; i++) {
+      for (var i = 0; i < files.length && !cancelUpload; i++) {
         if (mounted) setState(() => uploading = 'Uploading ${i + 1} of ${files.length}: ${files[i].name}');
         await uploadToDrive(cloud, index, File(files[i].path!), name: files[i].name, folderPath: target);
         uploaded++;
@@ -1093,7 +1171,12 @@ class _DriveHomeState extends State<DriveHome> {
         sizes[next] = (sizes[next] ?? 0) + item.size;
       }
     }
-    final names = subfolders.keys.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    final names = subfolders.keys.toList()
+      ..sort((a, b) {
+        final pa = pins.contains('$prefix$a'), pb = pins.contains('$prefix$b');
+        if (pa != pb) return pa ? -1 : 1;
+        return a.toLowerCase().compareTo(b.toLowerCase());
+      });
     if (sortBy == 'old') files.sort((a, b) => a.modified.compareTo(b.modified));
     if (sortBy == 'name') files.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     if (sortBy == 'size') files.sort((a, b) => b.size.compareTo(a.size));
@@ -1104,7 +1187,8 @@ class _DriveHomeState extends State<DriveHome> {
         delegate: SliverChildBuilderDelegate(childCount: rows, (_, i) {
           if (i < names.length) {
             return ListTile(
-              leading: const Icon(Icons.folder, size: 40),
+              leading: Icon(pins.contains('$prefix${names[i]}') ? Icons.folder_special : Icons.folder, size: 40),
+              onLongPress: () => _togglePin('$prefix${names[i]}'),
               title: Text(names[i]),
               subtitle: Text(mb(sizes[names[i]]!)),
               trailing: Text('${subfolders[names[i]]}'),
@@ -1128,7 +1212,7 @@ class _DriveHomeState extends State<DriveHome> {
       ),
       if (grid)
         SliverGrid(
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: columns, mainAxisSpacing: 2, crossAxisSpacing: 2),
           delegate: SliverChildBuilderDelegate(childCount: files.length, (_, i) => _gridTile(files[i], files, name: true)),
         ),
     ];
@@ -1136,11 +1220,11 @@ class _DriveHomeState extends State<DriveHome> {
 
   List<Widget> _photoSlivers(List<_Item> all) {
     final days = <String, List<_Item>>{};
-    for (final item in all.where((i) => i.isMedia)) {
+    for (final item in all.where((i) => i.isMedia && (!favoritesOnly || i.favorite))) {
       final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
       (days['${t.day}/${t.month}/${t.year}'] ??= []).add(item);
     }
-    listed = all.where((i) => i.isMedia).toList();
+    listed = all.where((i) => i.isMedia && (!favoritesOnly || i.favorite)).toList();
     return [
       if (view.isEmpty && query == null && !filtered) _onThisDay(all),
       for (final day in days.entries) ...[
@@ -1151,7 +1235,7 @@ class _DriveHomeState extends State<DriveHome> {
           ),
         ),
         SliverGrid(
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: columns, mainAxisSpacing: 2, crossAxisSpacing: 2),
           delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) => _gridTile(day.value[i], all)),
         ),
       ],
@@ -1195,14 +1279,14 @@ class _DriveHomeState extends State<DriveHome> {
                   decoration: const InputDecoration(hintText: 'Search files or folders', border: InputBorder.none),
                   onChanged: (v) => setState(() => query = v),
                 )
-              : Text(viewName ?? (favoritesOnly && tab == 0 ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
+              : Text(viewName ?? (favoritesOnly ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
           actions: [
             IconButton(
               icon: Icon(query == null ? Icons.search : Icons.close),
               tooltip: 'Search',
               onPressed: () => setState(() => query = query == null ? '' : null),
             ),
-            if (tab == 0 && view.isEmpty)
+            if (view.isEmpty)
               IconButton(
                 icon: Icon(favoritesOnly ? Icons.star : Icons.star_border),
                 tooltip: 'Favorites',
@@ -1214,6 +1298,15 @@ class _DriveHomeState extends State<DriveHome> {
                   _show(v);
                 } else if (v == 'type' || v == 'month') {
                   _pickFilter(v, shown);
+                } else if (v == 'backup') {
+                  _backupNow();
+                } else if (v == 'large') {
+                  setState(() {
+                    large = true;
+                    selected.clear();
+                  });
+                } else if (v == 'cols') {
+                  _nextColumns();
                 } else if (v == 'dups') {
                   setState(() {
                     duplicates = true;
@@ -1236,6 +1329,9 @@ class _DriveHomeState extends State<DriveHome> {
                 }
               },
               itemBuilder: (_) => [
+                const PopupMenuItem(value: 'backup', child: Text('Back up now')),
+                const PopupMenuItem(value: 'large', child: Text('Large files')),
+                PopupMenuItem(value: 'cols', child: Text('Grid size: $columns')),
                 const PopupMenuItem(value: 'type', child: Text('Filter by type')),
                 const PopupMenuItem(value: 'month', child: Text('Go to month')),
                 const PopupMenuItem(value: 'dups', child: Text('Find duplicates')),
@@ -1258,7 +1354,21 @@ class _DriveHomeState extends State<DriveHome> {
         body: Column(children: [
           if (loading || uploading != null) const LinearProgressIndicator(),
           if (uploading != null)
-            Padding(padding: const EdgeInsets.all(8), child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(children: [
+                Expanded(child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
+                if (uploading!.startsWith('Uploading'))
+                  TextButton(
+                    onPressed: () {
+                      cancelUpload = true;
+                      toast('Stopping after this file');
+                    },
+                    child: const Text('Cancel'),
+                  ),
+              ]),
+            ),
+          _backupCard(),
           Padding(
             padding: const EdgeInsets.all(8),
             child: InkWell(
@@ -1271,7 +1381,7 @@ class _DriveHomeState extends State<DriveHome> {
           if (filtered)
             Wrap(spacing: 8, children: [
               InputChip(
-                label: Text([if (duplicates) 'Extra copies', if (kind != null) kind!, if (month != null) month!].join(' · ')),
+                label: Text([if (large) 'Over 50 MB', if (duplicates) 'Extra copies', if (kind != null) kind!, if (month != null) month!].join(' · ')),
                 onDeleted: _clearFilters,
               ),
             ]),
@@ -1279,7 +1389,7 @@ class _DriveHomeState extends State<DriveHome> {
             child: RefreshIndicator(
               onRefresh: _sync,
               child: CustomScrollView(
-                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates'),
+                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: tab == 0 ? _fileSlivers(results, searching: words.isNotEmpty || filtered) : _photoSlivers(results),
               ),
