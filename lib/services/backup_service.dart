@@ -12,15 +12,21 @@ const kTask = 'auracloud.daily';
 const _kAlbums = 'backup_albums';
 const _kDone = 'backed_up_ids';
 
-/// Registers the periodic job (Wi-Fi/unmetered + battery not low). Safe to call repeatedly.
-Future<void> schedule() async {
+/// Registers the periodic job (by default Wi-Fi only, battery not low). Safe to call repeatedly;
+/// [replace] applies changed settings to the job that is already registered.
+Future<void> schedule({bool replace = false}) async {
   await Workmanager().initialize(callbackDispatcher);
+  final p = await SharedPreferences.getInstance();
   await Workmanager().registerPeriodicTask(
     kTask,
     kTask,
     frequency: const Duration(hours: 12),
-    existingWorkPolicy: ExistingWorkPolicy.keep,
-    constraints: Constraints(networkType: NetworkType.unmetered, requiresBatteryNotLow: true),
+    existingWorkPolicy: replace ? ExistingWorkPolicy.replace : ExistingWorkPolicy.keep,
+    constraints: Constraints(
+      networkType: (p.getBool('backup_mobile') ?? false) ? NetworkType.connected : NetworkType.unmetered,
+      requiresCharging: p.getBool('backup_charging') ?? false,
+      requiresBatteryNotLow: true,
+    ),
   );
 }
 
@@ -174,6 +180,7 @@ class BackupService {
                   .join('/');
               await uploadToDrive(cloud, index, f,
                   name: name,
+                  thumbnail: await a.thumbnailDataWithSize(const ThumbnailSize(320, 320), quality: 70),
                   folderPath: path.isEmpty ? kBackupsFolder : path,
                   created: a.createDateTime,
                   modified: a.modifiedDateTime,
@@ -201,6 +208,9 @@ class BackupService {
     } finally {
       _running = false;
       current = '';
+      // remembered for the Settings page
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('backup_last', '${DateTime.now().millisecondsSinceEpoch}|$uploaded|$failed');
       report(running: false);
     }
   }
