@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
 import '../services/drive_upload.dart';
 import '../services/security_service.dart';
+import '../services/telegram_cloud.dart';
 import 'common.dart';
 import 'offline.dart';
 import 'video_screen.dart';
@@ -589,14 +590,33 @@ class _DriveHomeState extends State<DriveHome> {
     if (ok == true) await _mark('tr', DateTime.now().millisecondsSinceEpoch);
   }
 
-  /// Removes files that are already in the Trash from the channel. Cannot be undone.
+  /// Removes the file's messages from the channel. Each one is read again first, so only a file
+  /// that is still in Trash, and really is that file, gets deleted.
+  Future<void> _erase(_Item item) async {
+    if (!item.complete) throw StateError('Not all parts of ${item.name} have been found');
+    final ids = [for (var i = 0; i < item.parts; i++) item.messages[i]!];
+    for (var i = 0; i < ids.length; i++) {
+      final m = await cloud.td.call({'@type': 'getMessage', 'chat_id': _drive.chatId, 'message_id': ids[i]});
+      final caption = _drive.overrides[ids[i]] ?? m['content']?['caption']?['text'] as String? ?? '';
+      if (!caption.startsWith('td1:')) throw StateError('${item.name} could not be checked');
+      final meta = jsonDecode(caption.substring(4)) as Map<String, dynamic>;
+      if (meta['id'] != item.id) throw StateError('${item.name} does not match its message');
+      if (i == 0 && meta['tr'] == null) throw StateError('${item.name} is no longer in Trash');
+    }
+    await cloud.td.call({'@type': 'deleteMessages', 'chat_id': _drive.chatId, 'message_ids': ids, 'revoke': true});
+    _drive.byId.remove(item.id);
+    await logTransfer('delete', item.name, 'Deleted forever');
+  }
+
   Future<void> _deleteForever() async {
-    final count = selected.length;
+    final list = _chosen;
+    final names = list.take(3).map((i) => i.name).join('\n');
+    final more = list.length > 3 ? '\n…and ${list.length - 3} more' : '';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Delete $count file${count == 1 ? '' : 's'} forever?'),
-        content: const Text('They will be removed from your Telegram channel. This cannot be undone.'),
+        title: Text('Delete ${list.length} file${list.length == 1 ? '' : 's'} forever?'),
+        content: Text('$names$more\n\nThey will be removed from your Telegram channel. This cannot be undone.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           TextButton(
@@ -606,17 +626,7 @@ class _DriveHomeState extends State<DriveHome> {
         ],
       ),
     );
-    if (ok != true) return;
-    await _each('Deleting', (item) async {
-      if (item.box != 'tr') throw StateError('${item.name} is not in the Trash');
-      await cloud.td.call({
-        '@type': 'deleteMessages',
-        'chat_id': _drive.chatId,
-        'message_ids': item.messages.values.toList(),
-        'revoke': true,
-      });
-      _drive.byId.remove(item.id);
-    });
+    if (ok == true) await _each('Deleting', _erase);
   }
 
   Future<void> _shareSelected() async {
