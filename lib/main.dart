@@ -30,6 +30,9 @@ void main() {
   cleanShared().ignore();
 }
 
+/// System, light or dark, as chosen in Settings.
+final themeMode = ValueNotifier(ThemeMode.system);
+
 class AuraApp extends StatefulWidget {
   const AuraApp({super.key});
   @override
@@ -45,6 +48,7 @@ class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    SharedPreferences.getInstance().then((p) => themeMode.value = ThemeMode.values[p.getInt('theme') ?? 0]);
   }
 
   @override
@@ -90,13 +94,17 @@ class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     const seed = Color(0xFF6C5CE7);
-    return MaterialApp(
+    return ValueListenableBuilder(
+      valueListenable: themeMode,
+      builder: (_, mode, __) => MaterialApp(
+      themeMode: mode,
       title: 'AuraCloud',
       navigatorKey: navKey,
       scaffoldMessengerKey: messengerKey,
       theme: ThemeData(useMaterial3: true, colorSchemeSeed: seed),
       darkTheme: ThemeData(useMaterial3: true, colorSchemeSeed: seed, brightness: Brightness.dark),
       home: const BootScreen(),
+    ),
     );
   }
 }
@@ -1222,6 +1230,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ValueListenableBuilder(valueListenable: BackupService.status, builder: (_, s, __) => _backupPanel(s)),
           ListTile(leading: const Icon(Icons.restart_alt), title: const Text('Back up everything again'), subtitle: const Text('Use this if files were deleted from the cloud'), onTap: _resetBackupHistory),
+          const BackupOptions(),
           const Divider(),
           ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
           if (pin)
@@ -1425,5 +1434,74 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   ),
                 ),
     );
+  }
+}
+
+// ============================ Backup options and theme ============================
+class BackupOptions extends StatefulWidget {
+  const BackupOptions({super.key});
+  @override
+  State<BackupOptions> createState() => _BackupOptionsState();
+}
+
+class _BackupOptionsState extends State<BackupOptions> {
+  SharedPreferences? prefs;
+
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance().then((p) async {
+      await p.reload(); // the background job writes the last result
+      if (mounted) setState(() => prefs = p);
+    });
+  }
+
+  Future<void> _set(String key, bool value) async {
+    await prefs!.setBool(key, value);
+    setState(() {});
+    try {
+      await schedule(replace: true);
+    } catch (e) {
+      toast('Could not apply the setting: $e');
+    }
+  }
+
+  String _last() {
+    final parts = prefs!.getString('backup_last')?.split('|');
+    if (parts == null || parts.length != 3) return 'Not yet';
+    final t = DateTime.fromMillisecondsSinceEpoch(int.parse(parts[0]));
+    String two(int n) => n.toString().padLeft(2, '0');
+    final failed = parts[2] == '0' ? '' : ', ${parts[2]} failed';
+    return '${t.day}/${t.month}/${t.year} ${two(t.hour)}:${two(t.minute)} · ${parts[1]} uploaded$failed';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = prefs;
+    if (p == null) return const SizedBox.shrink();
+    return Column(children: [
+      SwitchListTile(
+        title: const Text('Auto-backup on mobile data'),
+        subtitle: const Text('Off: Wi-Fi only'),
+        value: p.getBool('backup_mobile') ?? false,
+        onChanged: (v) => _set('backup_mobile', v),
+      ),
+      SwitchListTile(
+        title: const Text('Auto-backup only while charging'),
+        value: p.getBool('backup_charging') ?? false,
+        onChanged: (v) => _set('backup_charging', v),
+      ),
+      ListTile(leading: const Icon(Icons.history), title: const Text('Last backup'), subtitle: Text(_last())),
+      ListTile(
+        leading: const Icon(Icons.brightness_6),
+        title: const Text('Theme'),
+        subtitle: Text(const ['Same as phone', 'Light', 'Dark'][themeMode.value.index]),
+        onTap: () async {
+          final next = ThemeMode.values[(themeMode.value.index + 1) % 3];
+          await p.setInt('theme', next.index);
+          setState(() => themeMode.value = next);
+        },
+      ),
+    ]);
   }
 }
