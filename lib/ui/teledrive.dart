@@ -397,6 +397,75 @@ class _DriveHomeState extends State<DriveHome> {
   final selected = <String>{}; // item ids
   String? query; // null while the search box is closed
   String sortBy = 'new';
+  String? kind, month; // filters: 'Videos', '12/2026'
+  bool duplicates = false;
+
+  bool get filtered => kind != null || month != null || duplicates;
+
+  void _clearFilters() => setState(() {
+        kind = null;
+        month = null;
+        duplicates = false;
+        selected.clear();
+      });
+
+  static String _kindOf(_Item i) => i.mime.startsWith('image/')
+      ? 'Photos'
+      : i.mime.startsWith('video/')
+          ? 'Videos'
+          : i.mime.startsWith('audio/')
+              ? 'Audio'
+              : 'Other files';
+
+  static String _monthOf(_Item i) {
+    final t = DateTime.fromMillisecondsSinceEpoch(i.modified);
+    return '${t.month}/${t.year}';
+  }
+
+  /// Applies the type, month and duplicate filters. For duplicates, the newest copy of each
+  /// (same name and size) is left out, so what is listed are the extra copies.
+  List<_Item> _filter(List<_Item> list) {
+    var out = list;
+    if (duplicates) {
+      final seen = <String>{};
+      out = [for (final i in out) if (!seen.add('${i.name}|${i.size}')) i];
+    }
+    if (kind != null) out = out.where((i) => _kindOf(i) == kind).toList();
+    if (month != null) out = out.where((i) => _monthOf(i) == month).toList();
+    return out;
+  }
+
+  Future<String?> _choose(Map<String, String> options) => showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        builder: (ctx) => SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+            child: ListView(shrinkWrap: true, children: [
+              for (final e in options.entries) ListTile(title: Text(e.value), onTap: () => Navigator.pop(ctx, e.key)),
+            ]),
+          ),
+        ),
+      );
+
+  /// [all] is newest first, so the months come out in order.
+  Future<void> _pickFilter(String which, List<_Item> all) async {
+    final count = <String, int>{};
+    for (final i in all) {
+      final k = which == 'type' ? _kindOf(i) : _monthOf(i);
+      count[k] = (count[k] ?? 0) + 1;
+    }
+    final picked = await _choose({for (final e in count.entries) e.key: '${e.key}  (${e.value})'});
+    if (picked == null || !mounted) return;
+    setState(() {
+      if (which == 'type') {
+        kind = picked;
+      } else {
+        month = picked;
+      }
+      selected.clear();
+    });
+  }
   bool grid = false;
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
@@ -1008,7 +1077,7 @@ class _DriveHomeState extends State<DriveHome> {
       );
 
   List<Widget> _fileSlivers(List<_Item> all, {bool searching = false}) {
-    final subfolders = <String, int>{};
+    final subfolders = <String, int>{}, sizes = <String, int>{};
     final files = <_Item>[];
     final prefix = folder.isEmpty ? '' : '$folder/';
     for (final item in all) {
@@ -1021,6 +1090,7 @@ class _DriveHomeState extends State<DriveHome> {
       } else if (item.folder.startsWith(prefix)) {
         final next = item.folder.substring(prefix.length).split('/').first;
         subfolders[next] = (subfolders[next] ?? 0) + 1;
+        sizes[next] = (sizes[next] ?? 0) + item.size;
       }
     }
     final names = subfolders.keys.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
@@ -1036,6 +1106,7 @@ class _DriveHomeState extends State<DriveHome> {
             return ListTile(
               leading: const Icon(Icons.folder, size: 40),
               title: Text(names[i]),
+              subtitle: Text(mb(sizes[names[i]]!)),
               trailing: Text('${subfolders[names[i]]}'),
               onTap: () => setState(() => folder = '$prefix${names[i]}'),
             );
@@ -1044,7 +1115,8 @@ class _DriveHomeState extends State<DriveHome> {
           return ListTile(
             leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
             title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: Text(mb(item.size)),
+            subtitle: Text(searching && item.folder.isNotEmpty ? '${mb(item.size)} · ${item.folder}' : mb(item.size),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
             selected: selected.contains(item.id),
             trailing: selected.contains(item.id)
                 ? const Icon(Icons.check_circle)
@@ -1070,7 +1142,7 @@ class _DriveHomeState extends State<DriveHome> {
     }
     listed = all.where((i) => i.isMedia).toList();
     return [
-      if (view.isEmpty && query == null) _onThisDay(all),
+      if (view.isEmpty && query == null && !filtered) _onThisDay(all),
       for (final day in days.entries) ...[
         SliverToBoxAdapter(
           child: Padding(
@@ -1094,15 +1166,18 @@ class _DriveHomeState extends State<DriveHome> {
     final shown = words.isEmpty
         ? all
         : all.where((i) => i.name.toLowerCase().contains(words) || i.folder.toLowerCase().contains(words)).toList();
-    final total = shown.fold<int>(0, (sum, i) => sum + i.size);
+    final results = _filter(shown);
+    final total = _filter(shown).fold<int>(0, (sum, i) => sum + i.size);
     final atRoot = folder.isEmpty || tab == 1;
     final viewName = const {'ar': 'Archive', 'hd': 'Hidden', 'tr': 'Trash'}[view];
     return PopScope(
-      canPop: atRoot && view.isEmpty && selected.isEmpty && query == null,
+      canPop: atRoot && view.isEmpty && selected.isEmpty && query == null && !filtered,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (selected.isNotEmpty) {
           if (uploading == null) setState(selected.clear);
+        } else if (filtered) {
+          _clearFilters();
         } else if (query != null) {
           setState(() => query = null);
         } else if (view.isNotEmpty) {
@@ -1137,6 +1212,13 @@ class _DriveHomeState extends State<DriveHome> {
               onSelected: (v) {
                 if (v == 'ar' || v == 'tr') {
                   _show(v);
+                } else if (v == 'type' || v == 'month') {
+                  _pickFilter(v, shown);
+                } else if (v == 'dups') {
+                  setState(() {
+                    duplicates = true;
+                    selected.clear();
+                  });
                 } else if (v == 'sort') {
                   _pickSort();
                 } else if (v == 'grid') {
@@ -1154,6 +1236,9 @@ class _DriveHomeState extends State<DriveHome> {
                 }
               },
               itemBuilder: (_) => [
+                const PopupMenuItem(value: 'type', child: Text('Filter by type')),
+                const PopupMenuItem(value: 'month', child: Text('Go to month')),
+                const PopupMenuItem(value: 'dups', child: Text('Find duplicates')),
                 if (tab == 0) const PopupMenuItem(value: 'sort', child: Text('Sort by…')),
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 const PopupMenuItem(value: 'space', child: Text('Free up space')),
@@ -1177,19 +1262,26 @@ class _DriveHomeState extends State<DriveHome> {
           Padding(
             padding: const EdgeInsets.all(8),
             child: InkWell(
-              onTap: () => _showStorage(shown),
+              onTap: () => _showStorage(results),
               child: Text(error ??
-                  '${shown.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
+                  '${results.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
                       '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
             ),
           ),
+          if (filtered)
+            Wrap(spacing: 8, children: [
+              InputChip(
+                label: Text([if (duplicates) 'Extra copies', if (kind != null) kind!, if (month != null) month!].join(' · ')),
+                onDeleted: _clearFilters,
+              ),
+            ]),
           Expanded(
             child: RefreshIndicator(
               onRefresh: _sync,
               child: CustomScrollView(
-                key: PageStorageKey('$tab/$folder/$words'),
+                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates'),
                 physics: const AlwaysScrollableScrollPhysics(),
-                slivers: tab == 0 ? _fileSlivers(shown, searching: words.isNotEmpty) : _photoSlivers(shown),
+                slivers: tab == 0 ? _fileSlivers(results, searching: words.isNotEmpty || filtered) : _photoSlivers(results),
               ),
             ),
           ),
@@ -1226,6 +1318,26 @@ class _ViewerState extends State<_Viewer> {
   final files = <String, Future<File>>{};
   final zoom = TransformationController();
   bool zoomed = false;
+  Timer? slides;
+
+  void _slideshow() {
+    if (slides != null) {
+      setState(() {
+        slides!.cancel();
+        slides = null;
+      });
+      return;
+    }
+    setState(() {
+      slides = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (index >= widget.items.length - 1) {
+          _slideshow();
+        } else if (!zoomed) {
+          pages.nextPage(duration: const Duration(milliseconds: 400), curve: Curves.easeInOut);
+        }
+      });
+    });
+  }
 
   _Item get item => widget.items[index];
 
@@ -1233,6 +1345,7 @@ class _ViewerState extends State<_Viewer> {
 
   @override
   void dispose() {
+    slides?.cancel();
     pages.dispose();
     zoom.dispose();
     super.dispose();
@@ -1338,10 +1451,15 @@ class _ViewerState extends State<_Viewer> {
             IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: _share),
             IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: item.box == 'tr' ? null : _trash),
             PopupMenuButton<String>(
-              onSelected: (v) => v == 'info' ? _info() : _offline(),
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'offline', child: Text('Save for offline')),
-                PopupMenuItem(value: 'info', child: Text('Details')),
+              onSelected: (v) => v == 'info'
+                  ? _info()
+                  : v == 'slides'
+                      ? _slideshow()
+                      : _offline(),
+              itemBuilder: (_) => [
+                PopupMenuItem(value: 'slides', child: Text(slides == null ? 'Slideshow' : 'Stop slideshow')),
+                const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
+                const PopupMenuItem(value: 'info', child: Text('Details')),
               ],
             ),
           ],
