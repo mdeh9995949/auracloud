@@ -16,7 +16,8 @@ import 'offline.dart';
 import 'video_screen.dart';
 
 // The main page: the storage channel (TeleDrive's format). It adds files and changes the marks in
-// captions (favorite, archive, hidden, trash), which can all be undone. It never deletes messages.
+// captions (favorite, archive, hidden, trash), which can all be undone. The only thing that deletes
+// messages is "Delete forever" on files already in the Trash.
 //
 // Caption: "td1:" + JSON. n name, p folder path, fid folder id, m mime, s size, mt modified,
 // hd hidden, ar archived, fv favorite, tr trashed, e encrypted, pc/pi split parts.
@@ -588,6 +589,36 @@ class _DriveHomeState extends State<DriveHome> {
     if (ok == true) await _mark('tr', DateTime.now().millisecondsSinceEpoch);
   }
 
+  /// Removes files that are already in the Trash from the channel. Cannot be undone.
+  Future<void> _deleteForever() async {
+    final count = selected.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Delete $count file${count == 1 ? '' : 's'} forever?'),
+        content: const Text('They will be removed from your Telegram channel. This cannot be undone.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete forever', style: TextStyle(color: Colors.redAccent)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _each('Deleting', (item) async {
+      if (item.box != 'tr') throw StateError('${item.name} is not in the Trash');
+      await cloud.td.call({
+        '@type': 'deleteMessages',
+        'chat_id': _drive.chatId,
+        'message_ids': item.messages.values.toList(),
+        'revoke': true,
+      });
+      _drive.byId.remove(item.id);
+    });
+  }
+
   Future<void> _shareSelected() async {
     final copies = <XFile>[];
     final root = '${(await getTemporaryDirectory()).path}/aura_share/${DateTime.now().millisecondsSinceEpoch}';
@@ -634,6 +665,12 @@ class _DriveHomeState extends State<DriveHome> {
         else
           IconButton(icon: const Icon(Icons.restore), tooltip: 'Restore', onPressed: idle ? () => _mark(view, null) : null),
         IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: idle ? _shareSelected : null),
+        if (view == 'tr')
+          IconButton(
+            icon: const Icon(Icons.delete_forever, color: Colors.redAccent),
+            tooltip: 'Delete forever',
+            onPressed: idle ? _deleteForever : null,
+          ),
         if (view != 'tr')
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
@@ -773,6 +810,27 @@ class _DriveHomeState extends State<DriveHome> {
     }
   }
 
+  Future<void> _view(_Item item, List<_Item> list) async {
+    if (!item.mime.startsWith('image/')) return _open(item);
+    final media = list.where((i) => i.isMedia).toList();
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => _Viewer(this, media, media.indexOf(item))));
+    if (mounted) setState(() {});
+  }
+
+  /// One change from the viewer. Returns true if it worked.
+  Future<bool> _change(_Item item, Map<String, Object?> changes) async {
+    try {
+      await cloud.ensureOpen();
+      await _setMark(item, changes);
+      await _drive.save();
+      if (mounted) setState(() {});
+      return true;
+    } catch (e) {
+      toast('$e');
+      return false;
+    }
+  }
+
   Future<void> _offlineSelected() => _each('Saving', (item) async {
         await saveOffline(item.id, item.name, item.size, await _fetch(item));
       });
@@ -845,7 +903,7 @@ class _DriveHomeState extends State<DriveHome> {
             trailing: selected.contains(item.id)
                 ? const Icon(Icons.check_circle)
                 : IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
-            onTap: () => selected.isEmpty ? _open(item) : _toggle(item),
+            onTap: () => selected.isEmpty ? _view(item, files) : _toggle(item),
             onLongPress: () => _toggle(item),
           );
         }),
@@ -872,7 +930,7 @@ class _DriveHomeState extends State<DriveHome> {
           delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) {
             final item = day.value[i];
             return GestureDetector(
-              onTap: () => selected.isEmpty ? _open(item) : _toggle(item),
+              onTap: () => selected.isEmpty ? _view(item, all) : _toggle(item),
               onLongPress: () => _toggle(item),
               child: Stack(fit: StackFit.expand, children: [
                 ColoredBox(color: Colors.white10, child: _thumbView(item)),
@@ -1004,4 +1062,154 @@ class _DriveHomeState extends State<DriveHome> {
       ),
     );
   }
+}
+
+/// Full-screen photos: swipe for the next one, pinch or double-tap to zoom.
+class _Viewer extends StatefulWidget {
+  final _DriveHomeState home;
+  final List<_Item> items;
+  final int start;
+  const _Viewer(this.home, this.items, this.start);
+  @override
+  State<_Viewer> createState() => _ViewerState();
+}
+
+class _ViewerState extends State<_Viewer> {
+  late int index = widget.start;
+  late final pages = PageController(initialPage: widget.start);
+  final files = <String, Future<File>>{};
+  final zoom = TransformationController();
+  bool zoomed = false;
+
+  _Item get item => widget.items[index];
+
+  Future<File> _file(_Item i) => files[i.id] ??= widget.home._fetch(i);
+
+  @override
+  void dispose() {
+    pages.dispose();
+    zoom.dispose();
+    super.dispose();
+  }
+
+  void _toggleZoom() {
+    setState(() {
+      zoomed = !zoomed;
+      zoom.value = zoomed ? Matrix4.diagonal3Values(2.5, 2.5, 1) : Matrix4.identity();
+    });
+  }
+
+  Future<void> _share() async {
+    try {
+      await shareLocalFile(await _file(item), item.name);
+    } catch (e) {
+      files.remove(item.id);
+      toast('Share failed: $e');
+    }
+  }
+
+  Future<void> _offline() async {
+    try {
+      final i = item;
+      await saveOffline(i.id, i.name, i.size, await _file(i));
+      toast('Available offline: ${i.name}');
+    } catch (e) {
+      toast('Could not save: $e');
+    }
+  }
+
+  Future<void> _trash() async {
+    if (await widget.home._change(item, {'tr': DateTime.now().millisecondsSinceEpoch})) {
+      toast('Moved to Trash');
+      if (mounted) Navigator.of(context).pop();
+    }
+  }
+
+  void _info() {
+    final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
+    showDialog<void>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Details'),
+        content: Text('${item.name}\n\nFolder: ${item.folder.isEmpty ? '-' : item.folder}\n'
+            'Size: ${mb(item.size)}\nDate: ${t.day}/${t.month}/${t.year}'),
+      ),
+    );
+  }
+
+  Widget _page(_Item i) {
+    final preview = widget.home._thumbView(i, width: 720);
+    if (i.mime.startsWith('video/')) {
+      return Stack(fit: StackFit.expand, children: [
+        preview,
+        Center(
+          child: IconButton(
+            iconSize: 72,
+            icon: const Icon(Icons.play_circle, color: Colors.white),
+            onPressed: () => widget.home._open(i),
+          ),
+        ),
+      ]);
+    }
+    return FutureBuilder<File>(
+      future: _file(i),
+      builder: (_, s) {
+        if (s.hasError) return Center(child: Text('Could not load: ${s.error}', textAlign: TextAlign.center));
+        if (!s.hasData) {
+          // the small picture while the real one downloads
+          return Stack(fit: StackFit.expand, children: [preview, const Center(child: CircularProgressIndicator())]);
+        }
+        return GestureDetector(
+          onDoubleTap: _toggleZoom,
+          child: InteractiveViewer(
+            transformationController: i.id == item.id ? zoom : null,
+            maxScale: 6,
+            onInteractionEnd: (_) {
+              final on = zoom.value.getMaxScaleOnAxis() > 1.05;
+              if (on != zoomed) setState(() => zoomed = on);
+            },
+            child: Center(child: Image.file(s.data!, cacheWidth: 2160)),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(
+          title: Text('${index + 1} / ${widget.items.length}'),
+          actions: [
+            IconButton(
+              icon: Icon(item.favorite ? Icons.star : Icons.star_border),
+              tooltip: 'Favorite',
+              onPressed: () async {
+                await widget.home._change(item, {'fv': item.favorite ? null : true});
+                if (mounted) setState(() {});
+              },
+            ),
+            IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: _share),
+            IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: item.box == 'tr' ? null : _trash),
+            PopupMenuButton<String>(
+              onSelected: (v) => v == 'info' ? _info() : _offline(),
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'offline', child: Text('Save for offline')),
+                PopupMenuItem(value: 'info', child: Text('Details')),
+              ],
+            ),
+          ],
+        ),
+        body: PageView.builder(
+          controller: pages,
+          physics: zoomed ? const NeverScrollableScrollPhysics() : null,
+          itemCount: widget.items.length,
+          onPageChanged: (i) => setState(() {
+            index = i;
+            zoom.value = Matrix4.identity();
+            zoomed = false;
+          }),
+          itemBuilder: (_, i) => _page(widget.items[i]),
+        ),
+      );
 }
