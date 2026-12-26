@@ -202,6 +202,9 @@ class _DriveHomeState extends State<DriveHome> {
   @override
   void initState() {
     super.initState();
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) setState(() => grid = p.getBool('drive_grid') ?? false);
+    });
     _sync();
   }
 
@@ -393,6 +396,131 @@ class _DriveHomeState extends State<DriveHome> {
   String view = ''; // '', 'ar', 'hd' or 'tr'
   final selected = <String>{}; // item ids
   String? query; // null while the search box is closed
+  String sortBy = 'new';
+  bool grid = false;
+  List<_Item> listed = []; // the files now on screen, for "Select first 50"
+
+  Future<void> _setGrid() async {
+    setState(() => grid = !grid);
+    await (await SharedPreferences.getInstance()).setBool('drive_grid', grid);
+  }
+
+  void _pickSort() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          for (final e in const {'new': 'Newest first', 'old': 'Oldest first', 'name': 'Name', 'size': 'Largest first'}.entries)
+            ListTile(
+              title: Text(e.value),
+              trailing: sortBy == e.key ? const Icon(Icons.check) : null,
+              onTap: () {
+                Navigator.pop(ctx);
+                setState(() => sortBy = e.key);
+              },
+            ),
+        ]),
+      ),
+    );
+  }
+
+  /// Removes downloaded copies from this phone. Offline files and the channel are not touched.
+  Future<void> _freeSpace() async {
+    try {
+      await cloud.ensureOpen();
+      final used = (await cloud.td.call({'@type': 'getStorageStatisticsFast'}))['files_size'] as int? ?? 0;
+      if (!mounted) return;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Free up space'),
+          content: Text('Downloaded copies use about ${mb(used)}. Remove them? Your cloud files and Offline files stay.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+      await cloud.td.call({
+        '@type': 'optimizeStorage',
+        'size': 0,
+        'ttl': 0,
+        'count': 0,
+        'immunity_delay': 0,
+        'return_deleted_file_statistics': false,
+        'chat_limit': 0,
+      });
+      _media.clear();
+      _thumbs.clear();
+      PaintingBinding.instance.imageCache.clear();
+      if (mounted) setState(() {});
+      toast('Space freed');
+    } catch (e) {
+      toast('Could not free space: $e');
+    }
+  }
+
+  /// Photos taken on today's date in earlier years.
+  Widget _onThisDay(List<_Item> all) {
+    final now = DateTime.now();
+    final old = all.where((i) {
+      final t = DateTime.fromMillisecondsSinceEpoch(i.modified);
+      return i.isMedia && t.month == now.month && t.day == now.day && t.year < now.year;
+    }).toList();
+    if (old.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
+    return SliverToBoxAdapter(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+          child: Text('On this day · ${old.length}', style: Theme.of(context).textTheme.titleMedium),
+        ),
+        SizedBox(
+          height: 140,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            itemCount: old.length,
+            itemBuilder: (_, i) => GestureDetector(
+              onTap: () => _view(old[i], old),
+              child: Container(
+                width: 110,
+                margin: const EdgeInsets.only(left: 8),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Expanded(child: _thumbView(old[i])),
+                  Text('${DateTime.fromMillisecondsSinceEpoch(old[i].modified).year}', textAlign: TextAlign.center),
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _gridTile(_Item item, List<_Item> list, {bool name = false}) => GestureDetector(
+        onTap: () => selected.isEmpty ? _view(item, list) : _toggle(item),
+        onLongPress: () => _toggle(item),
+        child: Stack(fit: StackFit.expand, children: [
+          ColoredBox(color: Colors.white10, child: _thumbView(item)),
+          if (item.mime.startsWith('video/'))
+            const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
+          if (name)
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: Container(
+                width: double.infinity,
+                color: Colors.black54,
+                padding: const EdgeInsets.all(3),
+                child: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: Colors.white)),
+              ),
+            ),
+          if (selected.contains(item.id))
+            const ColoredBox(
+              color: Colors.black45,
+              child: Align(alignment: Alignment.topRight, child: Icon(Icons.check_circle, color: Colors.white)),
+            ),
+        ]),
+      );
 
   /// Files and size by kind, shown when the count line is tapped.
   void _showStorage(List<_Item> all) {
@@ -685,7 +813,9 @@ class _DriveHomeState extends State<DriveHome> {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'offline'
+          onSelected: (v) => v == 'first50'
+              ? setState(() => selected.addAll(listed.take(selected.length < 50 ? 50 - selected.length : 0).map((i) => i.id)))
+              : v == 'offline'
               ? _offlineSelected()
               : v == 'phone'
               ? _downloadSelected()
@@ -695,6 +825,7 @@ class _DriveHomeState extends State<DriveHome> {
                       ? _move()
                       : _mark(v, true),
           itemBuilder: (_) => [
+            const PopupMenuItem(value: 'first50', child: Text('Select first 50')),
             const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
             const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
             if (view.isEmpty && selected.length == 1) const PopupMenuItem(value: 'rename', child: Text('Rename')),
@@ -893,9 +1024,14 @@ class _DriveHomeState extends State<DriveHome> {
       }
     }
     final names = subfolders.keys.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    if (sortBy == 'old') files.sort((a, b) => a.modified.compareTo(b.modified));
+    if (sortBy == 'name') files.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    if (sortBy == 'size') files.sort((a, b) => b.size.compareTo(a.size));
+    listed = files;
+    final rows = grid ? names.length : names.length + files.length;
     return [
       SliverList(
-        delegate: SliverChildBuilderDelegate(childCount: names.length + files.length, (_, i) {
+        delegate: SliverChildBuilderDelegate(childCount: rows, (_, i) {
           if (i < names.length) {
             return ListTile(
               leading: const Icon(Icons.folder, size: 40),
@@ -918,6 +1054,11 @@ class _DriveHomeState extends State<DriveHome> {
           );
         }),
       ),
+      if (grid)
+        SliverGrid(
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+          delegate: SliverChildBuilderDelegate(childCount: files.length, (_, i) => _gridTile(files[i], files, name: true)),
+        ),
     ];
   }
 
@@ -927,7 +1068,9 @@ class _DriveHomeState extends State<DriveHome> {
       final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
       (days['${t.day}/${t.month}/${t.year}'] ??= []).add(item);
     }
+    listed = all.where((i) => i.isMedia).toList();
     return [
+      if (view.isEmpty && query == null) _onThisDay(all),
       for (final day in days.entries) ...[
         SliverToBoxAdapter(
           child: Padding(
@@ -937,23 +1080,7 @@ class _DriveHomeState extends State<DriveHome> {
         ),
         SliverGrid(
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
-          delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) {
-            final item = day.value[i];
-            return GestureDetector(
-              onTap: () => selected.isEmpty ? _view(item, all) : _toggle(item),
-              onLongPress: () => _toggle(item),
-              child: Stack(fit: StackFit.expand, children: [
-                ColoredBox(color: Colors.white10, child: _thumbView(item)),
-                if (item.mime.startsWith('video/'))
-                  const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
-                if (selected.contains(item.id))
-                  const ColoredBox(
-                    color: Colors.black45,
-                    child: Align(alignment: Alignment.topRight, child: Icon(Icons.check_circle, color: Colors.white)),
-                  ),
-              ]),
-            );
-          }),
+          delegate: SliverChildBuilderDelegate(childCount: day.value.length, (_, i) => _gridTile(day.value[i], all)),
         ),
       ],
     ];
@@ -1010,6 +1137,12 @@ class _DriveHomeState extends State<DriveHome> {
               onSelected: (v) {
                 if (v == 'ar' || v == 'tr') {
                   _show(v);
+                } else if (v == 'sort') {
+                  _pickSort();
+                } else if (v == 'grid') {
+                  _setGrid();
+                } else if (v == 'space') {
+                  _freeSpace();
                 } else if (v == 'offline') {
                   Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()));
                 } else if (v == 'hd') {
@@ -1020,13 +1153,16 @@ class _DriveHomeState extends State<DriveHome> {
                   Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
                 }
               },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'ar', child: Text('Archive')),
-                PopupMenuItem(value: 'hd', child: Text('Hidden')),
-                PopupMenuItem(value: 'tr', child: Text('Trash')),
-                PopupMenuItem(value: 'offline', child: Text('Offline files')),
-                PopupMenuItem(value: 'settings', child: Text('Settings')),
-                PopupMenuItem(value: 'all', child: Text('Read everything again')),
+              itemBuilder: (_) => [
+                if (tab == 0) const PopupMenuItem(value: 'sort', child: Text('Sort by…')),
+                if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
+                const PopupMenuItem(value: 'space', child: Text('Free up space')),
+                const PopupMenuItem(value: 'ar', child: Text('Archive')),
+                const PopupMenuItem(value: 'hd', child: Text('Hidden')),
+                const PopupMenuItem(value: 'tr', child: Text('Trash')),
+                const PopupMenuItem(value: 'offline', child: Text('Offline files')),
+                const PopupMenuItem(value: 'settings', child: Text('Settings')),
+                const PopupMenuItem(value: 'all', child: Text('Read everything again')),
               ],
             ),
           ],
