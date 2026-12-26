@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -209,16 +210,23 @@ class _DriveHomeState extends State<DriveHome> {
         grid = p.getBool('drive_grid') ?? false;
         columns = p.getInt('drive_cols') ?? 3;
         pins = (p.getStringList('drive_pins') ?? const []).toSet();
+        tab = p.getInt('drive_tab') ?? 0;
+        sortBy = p.getString('drive_sort') ?? 'new';
       });
     });
     backingUp = BackupService.status.value.running;
     BackupService.status.addListener(_backupChanged);
+    _shareChannel.setMethodCallHandler((call) async {
+      if (call.method == 'shared') await _takeShared();
+    });
+    _takeShared();
     _sync();
   }
 
   @override
   void dispose() {
     BackupService.status.removeListener(_backupChanged);
+    _shareChannel.setMethodCallHandler(null);
     super.dispose();
   }
 
@@ -563,6 +571,7 @@ class _DriveHomeState extends State<DriveHome> {
               onTap: () {
                 Navigator.pop(ctx);
                 setState(() => sortBy = e.key);
+                SharedPreferences.getInstance().then((p) => p.setString('drive_sort', e.key));
               },
             ),
         ]),
@@ -789,25 +798,8 @@ class _DriveHomeState extends State<DriveHome> {
 
   /// Moves the selection to an existing folder, or to a new one typed by the user.
   Future<void> _move() async {
-    final folders = _drive.byId.values.where(_visible).map((i) => i.folder).where((f) => f.isNotEmpty).toSet().toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    var target = await showDialog<String>(
-      context: context,
-      builder: (ctx) => SimpleDialog(title: const Text('Move to'), children: [
-        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, '+'), child: const Text('➕ New folder…')),
-        for (final f in folders) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, f), child: Text(f)),
-      ]),
-    );
-    if (target == '+') {
-      final name = await _ask('New folder name', '');
-      target = name == null ? null : _trim(name);
-    }
-    if (target == null || target.isEmpty || !mounted) return;
-    final path = target;
-    if (_drive.privatePaths.any((p) => path == p || path.startsWith('$p/'))) {
-      toast('That is a hidden or trashed folder');
-      return;
-    }
+    final path = await _pickFolder('Move to');
+    if (path == null || !mounted) return;
     String? folderId;
     for (final id in _drive.folders.keys) {
       if (!_private(id) && _pathOf(id) == path) folderId = id;
@@ -938,7 +930,10 @@ class _DriveHomeState extends State<DriveHome> {
     final allFavorite = _chosen.every((i) => i.favorite);
     return AppBar(
       leading: IconButton(icon: const Icon(Icons.close), onPressed: idle ? () => setState(selected.clear) : null),
-      title: Text('${selected.length}'),
+      title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('${selected.length}', style: const TextStyle(fontSize: 18)),
+        Text(mb(_chosen.fold<int>(0, (sum, i) => sum + i.size)), style: const TextStyle(fontSize: 12)),
+      ]),
       actions: [
         if (view.isEmpty)
           IconButton(
@@ -987,17 +982,20 @@ class _DriveHomeState extends State<DriveHome> {
   Future<void> _upload() async {
     final picked = await FilePicker.platform.pickFiles(allowMultiple: true);
     if (picked == null || !mounted) return;
-    final target = folder;
+    await _uploadPaths([for (final f in picked.files) if (f.path != null) f.path!], folder);
+  }
+
+  Future<void> _uploadPaths(List<String> paths, String target) async {
     var uploaded = 0;
     cancelUpload = false;
     setState(() => uploading = 'Preparing…');
     try {
       final index = await DriveIndex.load();
       if (index == null) throw StateError('Wait until the list has finished loading, then try again.');
-      final files = picked.files.where((f) => f.path != null).toList();
-      for (var i = 0; i < files.length && !cancelUpload; i++) {
-        if (mounted) setState(() => uploading = 'Uploading ${i + 1} of ${files.length}: ${files[i].name}');
-        await uploadToDrive(cloud, index, File(files[i].path!), name: files[i].name, folderPath: target);
+      for (var i = 0; i < paths.length && !cancelUpload; i++) {
+        final name = paths[i].split('/').last;
+        if (mounted) setState(() => uploading = 'Uploading ${i + 1} of ${paths.length}: $name');
+        await uploadToDrive(cloud, index, File(paths[i]), name: name, folderPath: target);
         uploaded++;
       }
       toast('Uploaded $uploaded file${uploaded == 1 ? '' : 's'}');
@@ -1006,6 +1004,50 @@ class _DriveHomeState extends State<DriveHome> {
     }
     if (mounted) setState(() => uploading = null);
     await _sync();
+  }
+
+  static const _shareChannel = MethodChannel('auracloud/share');
+
+  /// Files another app shared to AuraCloud: ask for a folder, then upload them.
+  Future<void> _takeShared() async {
+    try {
+      final paths = await _shareChannel.invokeListMethod<String>('take') ?? const <String>[];
+      if (paths.isEmpty || !mounted) return;
+      if (uploading != null) {
+        toast('An upload is already running. Share again when it has finished.');
+        return;
+      }
+      await _drive.restore();
+      if (!mounted) return;
+      final target = await _pickFolder('Upload ${paths.length} shared file${paths.length == 1 ? '' : 's'} to');
+      if (target != null && mounted) await _uploadPaths(paths, target);
+    } catch (e) {
+      toast('Could not take the shared files: $e');
+    }
+  }
+
+  /// An existing folder or a new one. Null if the user backed out.
+  Future<String?> _pickFolder(String title) async {
+    final folders = _drive.byId.values.where(_visible).map((i) => i.folder).where((f) => f.isNotEmpty).toSet().toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    var target = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(title: Text(title), children: [
+        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, '+'), child: const Text('➕ New folder…')),
+        for (final f in folders) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, f), child: Text(f)),
+      ]),
+    );
+    if (target == '+') {
+      final name = await _ask('New folder name', '');
+      target = name == null ? null : _trim(name);
+    }
+    if (target == null || target.isEmpty) return null;
+    final path = target;
+    if (_drive.privatePaths.any((p) => path == p || path.startsWith('$p/'))) {
+      toast('That is a hidden or trashed folder');
+      return null;
+    }
+    return path;
   }
 
   Future<File> _fetch(_Item item) async {
@@ -1132,7 +1174,7 @@ class _DriveHomeState extends State<DriveHome> {
       } else if (item.mime.startsWith('image/')) {
         if (!mounted) return;
         await Navigator.of(context).push(MaterialPageRoute(builder: (_) => ImagePreview(file, item.name)));
-      } else if (item.mime.startsWith('video/')) {
+      } else if (item.mime.startsWith('video/') || item.mime.startsWith('audio/')) {
         if (!mounted) return;
         await Navigator.of(context).push(MaterialPageRoute(builder: (_) => VideoScreen(file, item.name)));
       } else {
@@ -1388,20 +1430,28 @@ class _DriveHomeState extends State<DriveHome> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: _sync,
-              child: CustomScrollView(
+              child: Scrollbar(
+                interactive: true,
+                thickness: 10,
+                radius: const Radius.circular(5),
+                child: CustomScrollView(
                 key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: tab == 0 ? _fileSlivers(results, searching: words.isNotEmpty || filtered) : _photoSlivers(results),
+              ),
               ),
             ),
           ),
         ]),
         bottomNavigationBar: view.isNotEmpty ? null : NavigationBar(
           selectedIndex: tab,
-          onDestinationSelected: (i) => setState(() {
-            tab = i;
-            selected.clear();
-          }),
+          onDestinationSelected: (i) {
+            setState(() {
+              tab = i;
+              selected.clear();
+            });
+            SharedPreferences.getInstance().then((p) => p.setInt('drive_tab', i));
+          },
           destinations: const [
             NavigationDestination(icon: Icon(Icons.folder), label: 'Files'),
             NavigationDestination(icon: Icon(Icons.photo_library), label: 'Photos'),
