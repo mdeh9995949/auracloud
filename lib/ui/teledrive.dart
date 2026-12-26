@@ -32,6 +32,7 @@ class _Item {
   String? folderId;
   final int size, modified, parts;
   bool favorite, hidden, archived;
+  String? hash; // of the content, when the caption has one
   int? trashed;
   final Map<int, int> messages; // part index -> message id
   _Item(this.id, this.name, this.path, this.folderId, this.mime, this.size, this.modified, this.parts,
@@ -45,11 +46,12 @@ class _Item {
 
   Map<String, dynamic> toJson() => {
         'i': id, 'n': name, 'p': path, 'f': folderId, 'm': mime, 's': size, 't': modified, 'c': parts,
-        'v': favorite, 'hd': hidden, 'ar': archived, 'tr': trashed, 'x': {for (final e in messages.entries) '${e.key}': e.value},
+        'v': favorite, 'hd': hidden, 'ar': archived, 'tr': trashed, 'h': hash, 'x': {for (final e in messages.entries) '${e.key}': e.value},
       };
   static _Item fromJson(Map<String, dynamic> j) => _Item(j['i'], j['n'], j['p'], j['f'], j['m'], j['s'], j['t'], j['c'],
       j['v'], {for (final e in (j['x'] as Map).entries) int.parse(e.key as String): e.value as int},
-      hidden: j['hd'] ?? false, archived: j['ar'] ?? false, trashed: j['tr']);
+      hidden: j['hd'] ?? false, archived: j['ar'] ?? false, trashed: j['tr'])
+    ..hash = j['h'];
 }
 
 class _Drive {
@@ -67,7 +69,7 @@ class _Drive {
 
   Future<void> save() async {
     final data = jsonEncode({
-      'ver': 2, 'marks': 1, 'skipped': skipped, 'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
+      'ver': 2, 'marks': 2, 'skipped': skipped, 'chat': chatId, 'oldest': oldest, 'newest': newest, 'locked': locked, 'finished': finished,
       'folders': folders.values.toList(),
       'co': [for (final e in overrides.entries) {'m': e.key, 'c': e.value}],
       'items': [for (final i in byId.values) i.toJson()],
@@ -83,7 +85,7 @@ class _Drive {
     restored = true;
     try {
       final j = jsonDecode(await (await _file).readAsString()) as Map<String, dynamic>;
-      if (j['ver'] != 2 || j['marks'] != 1) return; // an older list: read the channel once more
+      if (j['ver'] != 2 || j['marks'] != 2) return; // an older list: read the channel once more
       skipped.addAll([for (final s in j['skipped'] as List) (s as List).cast<Object>()]);
       setFolders(j['folders'] as List, j['co'] as List);
       for (final i in j['items'] as List) {
@@ -399,7 +401,8 @@ class _DriveHomeState extends State<DriveHome> {
       _drive.byId[id] = _Item(id, meta['n'] as String, _trim(meta['p'] as String? ?? ''), meta['fid'] as String?,
           meta['m'] as String? ?? '', meta['s'] as int? ?? 0, meta['mt'] as int? ?? 0, parts, meta['fv'] == true,
           {...?known?.messages, ...?_drive.waitingParts.remove(id), 0: messageId},
-          hidden: meta['hd'] == true, archived: meta['ar'] == true, trashed: meta['tr'] as int?);
+          hidden: meta['hd'] == true, archived: meta['ar'] == true, trashed: meta['tr'] as int?)
+        ..hash = meta['h'] as String?;
     } catch (_) {} // not a caption this app understands
   }
 
@@ -429,6 +432,32 @@ class _DriveHomeState extends State<DriveHome> {
   Future<void> _nextColumns() async {
     setState(() => columns = columns >= 5 ? 2 : columns + 1);
     await (await SharedPreferences.getInstance()).setInt('drive_cols', columns);
+  }
+
+  Future<void> _folderMenu(String path) async {
+    final choice = await _choose({
+      'pin': pins.contains(path) ? 'Unpin folder' : 'Pin to the top',
+      'details': 'Folder details',
+      'select': 'Open and select its files (up to 50)',
+    });
+    if (choice == null || !mounted) return;
+    final inside = _drive.byId.values
+        .where((i) => i.box == view && _visible(i) && (i.folder == path || i.folder.startsWith('$path/')))
+        .toList();
+    if (choice == 'pin') {
+      await _togglePin(path);
+    } else if (choice == 'details') {
+      _showStorage(inside);
+    } else {
+      final direct = inside.where((i) => i.folder == path).toList()..sort((a, b) => b.modified.compareTo(a.modified));
+      if (direct.isEmpty) toast('This folder only has sub-folders');
+      setState(() {
+        folder = path;
+        selected
+          ..clear()
+          ..addAll(direct.take(50).map((i) => i.id));
+      });
+    }
   }
 
   Future<void> _togglePin(String path) async {
@@ -512,7 +541,8 @@ class _DriveHomeState extends State<DriveHome> {
     var out = list;
     if (duplicates) {
       final seen = <String>{};
-      out = [for (final i in out) if (!seen.add('${i.name}|${i.size}')) i];
+      // Same content, judged by the fingerprint in the caption; files without one are never listed.
+      out = [for (final i in out) if (i.hash != null && !seen.add('${i.hash}|${i.size}')) i];
     }
     if (kind != null) out = out.where((i) => _kindOf(i) == kind).toList();
     if (month != null) out = out.where((i) => _monthOf(i) == month).toList();
@@ -1230,7 +1260,7 @@ class _DriveHomeState extends State<DriveHome> {
           if (i < names.length) {
             return ListTile(
               leading: Icon(pins.contains('$prefix${names[i]}') ? Icons.folder_special : Icons.folder, size: 40),
-              onLongPress: () => _togglePin('$prefix${names[i]}'),
+              onLongPress: () => _folderMenu('$prefix${names[i]}'),
               title: Text(names[i]),
               subtitle: Text(mb(sizes[names[i]]!)),
               trailing: Text('${subfolders[names[i]]}'),

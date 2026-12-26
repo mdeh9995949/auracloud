@@ -1,5 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import '../main.dart' show shareLocalFile;
 
@@ -15,21 +17,55 @@ class VideoScreen extends StatefulWidget {
 class _VideoScreenState extends State<VideoScreen> {
   late final VideoPlayerController video = VideoPlayerController.file(widget.file);
   String? error;
+  bool wide = false; // full screen, sideways
+
+  String get _key => 'video_pos_${widget.title}';
+
+  /// Full screen in landscape, or back to normal.
+  void _setWide(bool on) {
+    SystemChrome.setPreferredOrientations(on ? [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : []);
+    SystemChrome.setEnabledSystemUIMode(on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
+    if (mounted) setState(() => wide = on);
+  }
+
+  /// Carries on from where this video was left last time.
+  Future<void> _start() async {
+    await video.initialize();
+    final saved = (await SharedPreferences.getInstance()).getInt(_key) ?? 0;
+    if (!mounted) return;
+    if (saved > 0 && saved < video.value.duration.inMilliseconds) {
+      await video.seekTo(Duration(milliseconds: saved));
+    }
+    if (!mounted) return;
+    setState(() {});
+    await video.play();
+  }
+
+  /// Remembers the position, unless the video was barely started or nearly over.
+  void _remember() {
+    final value = video.value;
+    if (!value.isInitialized) return;
+    final at = value.position.inMilliseconds;
+    final keep = at > 5000 && at < value.duration.inMilliseconds - 5000;
+    final key = _key;
+    SharedPreferences.getInstance().then((p) => keep ? p.setInt(key, at) : p.remove(key));
+  }
 
   @override
   void initState() {
     super.initState();
-    video.initialize().then((_) {
-      if (!mounted) return;
-      setState(() {});
-      video.play();
-    }).catchError((Object e) {
+    _start().catchError((Object e) {
       if (mounted) setState(() => error = '$e');
     });
   }
 
   @override
   void dispose() {
+    _remember();
+    if (wide) {
+      SystemChrome.setPreferredOrientations([]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     video.dispose();
     super.dispose();
   }
@@ -42,9 +78,14 @@ class _VideoScreenState extends State<VideoScreen> {
   void _seek(int seconds) => video.seekTo(video.value.position + Duration(seconds: seconds));
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+        canPop: !wide,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _setWide(false);
+        },
+        child: Scaffold(
         backgroundColor: Colors.black,
-        appBar: AppBar(
+        appBar: wide ? null : AppBar(
           title: Text(widget.title),
           actions: [IconButton(icon: const Icon(Icons.share), onPressed: () => shareLocalFile(widget.file, widget.title))],
         ),
@@ -79,8 +120,24 @@ class _VideoScreenState extends State<VideoScreen> {
                             IconButton(icon: const Icon(Icons.forward_10), onPressed: () => _seek(10)),
                             Text(_time(value.duration)),
                           ]),
+                          Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                            PopupMenuButton<double>(
+                              initialValue: value.playbackSpeed,
+                              onSelected: video.setPlaybackSpeed,
+                              itemBuilder: (_) => [
+                                for (final x in const [0.5, 1.0, 1.25, 1.5, 2.0]) PopupMenuItem(value: x, child: Text('${x}x')),
+                              ],
+                              child: Padding(padding: const EdgeInsets.all(12), child: Text('Speed ${value.playbackSpeed}x')),
+                            ),
+                            IconButton(
+                              icon: Icon(wide ? Icons.fullscreen_exit : Icons.fullscreen),
+                              tooltip: 'Full screen',
+                              onPressed: () => _setWide(!wide),
+                            ),
+                          ]),
                         ]),
                 ),
         ),
+      ),
       );
 }
