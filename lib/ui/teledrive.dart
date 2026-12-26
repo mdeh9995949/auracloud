@@ -423,11 +423,11 @@ class _DriveHomeState extends State<DriveHome> {
   String? query; // null while the search box is closed
   String sortBy = 'new';
   String? kind, month; // filters: 'Videos', '12/2026'
-  bool duplicates = false, large = false, cancelUpload = false, backingUp = false;
+  bool recent = false, duplicates = false, large = false, cancelUpload = false, backingUp = false;
   Set<String> pins = {};
   int columns = 3;
 
-  bool get filtered => kind != null || month != null || duplicates || large;
+  bool get filtered => recent || kind != null || month != null || duplicates || large;
 
   Future<void> _nextColumns() async {
     setState(() => columns = columns >= 5 ? 2 : columns + 1);
@@ -519,6 +519,7 @@ class _DriveHomeState extends State<DriveHome> {
         month = null;
         duplicates = false;
         large = false;
+        recent = false;
         selected.clear();
       });
 
@@ -539,6 +540,10 @@ class _DriveHomeState extends State<DriveHome> {
   /// (same name and size) is left out, so what is listed are the extra copies.
   List<_Item> _filter(List<_Item> list) {
     var out = list;
+    if (recent) {
+      // the latest 100 added to the channel, whatever the date of the file
+      out = (out.toList()..sort((a, b) => b.messages[0]!.compareTo(a.messages[0]!))).take(100).toList();
+    }
     if (duplicates) {
       final seen = <String>{};
       // Same content, judged by the fingerprint in the caption; files without one are never listed.
@@ -883,7 +888,32 @@ class _DriveHomeState extends State<DriveHome> {
         ],
       ),
     );
-    if (ok == true) await _mark('tr', DateTime.now().millisecondsSinceEpoch);
+    if (ok != true) return;
+    final ids = selected.toList();
+    await _mark('tr', DateTime.now().millisecondsSinceEpoch);
+    _offerUndo(ids);
+  }
+
+  /// A short chance to take back a move to Trash.
+  void _offerUndo(List<String> ids) {
+    final moved = [for (final id in ids) if (_drive.byId[id]?.trashed != null) id];
+    if (moved.isEmpty || !mounted) return;
+    messengerKey.currentState
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        duration: const Duration(seconds: 8),
+        content: Text('Moved ${moved.length} to Trash'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () {
+            if (!mounted || uploading != null) return;
+            selected
+              ..clear()
+              ..addAll(moved);
+            _mark('tr', null);
+          },
+        ),
+      ));
   }
 
   /// Removes the file's messages from the channel. Each one is read again first, so only a file
@@ -1372,6 +1402,11 @@ class _DriveHomeState extends State<DriveHome> {
                   _pickFilter(v, shown);
                 } else if (v == 'backup') {
                   _backupNow();
+                } else if (v == 'recent') {
+                  setState(() {
+                    recent = true;
+                    selected.clear();
+                  });
                 } else if (v == 'large') {
                   setState(() {
                     large = true;
@@ -1402,6 +1437,7 @@ class _DriveHomeState extends State<DriveHome> {
               },
               itemBuilder: (_) => [
                 const PopupMenuItem(value: 'backup', child: Text('Back up now')),
+                const PopupMenuItem(value: 'recent', child: Text('Recently added')),
                 const PopupMenuItem(value: 'large', child: Text('Large files')),
                 PopupMenuItem(value: 'cols', child: Text('Grid size: $columns')),
                 const PopupMenuItem(value: 'type', child: Text('Filter by type')),
@@ -1453,7 +1489,7 @@ class _DriveHomeState extends State<DriveHome> {
           if (filtered)
             Wrap(spacing: 8, children: [
               InputChip(
-                label: Text([if (large) 'Over 50 MB', if (duplicates) 'Extra copies', if (kind != null) kind!, if (month != null) month!].join(' · ')),
+                label: Text([if (recent) 'Recently added', if (large) 'Over 50 MB', if (duplicates) 'Extra copies', if (kind != null) kind!, if (month != null) month!].join(' · ')),
                 onDeleted: _clearFilters,
               ),
             ]),
@@ -1465,7 +1501,7 @@ class _DriveHomeState extends State<DriveHome> {
                 thickness: 10,
                 radius: const Radius.circular(5),
                 child: CustomScrollView(
-                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large'),
+                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large/$recent'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: tab == 0 ? _fileSlivers(results, searching: words.isNotEmpty || filtered) : _photoSlivers(results),
               ),
@@ -1569,7 +1605,7 @@ class _ViewerState extends State<_Viewer> {
 
   Future<void> _trash() async {
     if (await widget.home._change(item, {'tr': DateTime.now().millisecondsSinceEpoch})) {
-      toast('Moved to Trash');
+      widget.home._offerUndo([item.id]);
       if (mounted) Navigator.of(context).pop();
     }
   }
