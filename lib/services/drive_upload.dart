@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
+import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'telegram_cloud.dart';
@@ -68,6 +71,32 @@ class DriveIndex {
       (size != null && f.size == size) || (modified != null && (f.modified - modified).abs() < 2000));
 }
 
+/// A small JPEG of a photo, made off the UI thread. Null if the format cannot be read.
+Future<Uint8List?> _shrink(String path) => Isolate.run(() {
+      final decoded = img.decodeImage(File(path).readAsBytesSync());
+      if (decoded == null) return null;
+      final upright = img.bakeOrientation(decoded);
+      final small = upright.width >= upright.height
+          ? img.copyResize(upright, width: 320)
+          : img.copyResize(upright, height: 320);
+      return img.encodeJpg(small, quality: 70);
+    });
+
+/// The preview to send with a file. A missing preview never stops an upload.
+Future<File?> _thumbnailFile(File file, String name, Uint8List? given) async {
+  try {
+    var bytes = given;
+    if (bytes == null && (_mimes[name.split('.').last.toLowerCase()] ?? '').startsWith('image/')) {
+      bytes = await _shrink(file.path);
+    }
+    if (bytes == null || bytes.length > 190 * 1024) return null;
+    final temp = File('${(await getTemporaryDirectory()).path}/thumb_${const Uuid().v4()}.jpg');
+    return await temp.writeAsBytes(bytes);
+  } catch (_) {
+    return null;
+  }
+}
+
 Future<void> uploadToDrive(
   TelegramCloud cloud,
   DriveIndex index,
@@ -79,6 +108,7 @@ Future<void> uploadToDrive(
   int? width,
   int? height,
   int? durationMs,
+  Uint8List? thumbnail,
 }) async {
   try {
     final size = await file.length();
@@ -99,7 +129,11 @@ Future<void> uploadToDrive(
       if (height != null && height > 0) 'ht': height,
       if (durationMs != null && durationMs > 0) 'd': durationMs,
     })}';
-    await cloud.sendDocument(index.chatId, file, caption);
+    final preview = await _thumbnailFile(file, name, thumbnail);
+    await cloud.sendDocument(index.chatId, file, caption, thumbnail: preview);
+    try {
+      await preview?.delete();
+    } catch (_) {}
     index.add(name, size, changed);
     await logTransfer('upload', name, folderPath.isEmpty ? 'AuraCloud' : folderPath);
   } catch (e) {

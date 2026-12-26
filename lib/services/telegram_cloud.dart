@@ -425,7 +425,7 @@ class TelegramCloud {
       });
 
   /// Posts [file] with [caption] to a chat and waits until Telegram has it.
-  Future<void> sendDocument(int chat, File file, String caption) => _track(() async {
+  Future<void> sendDocument(int chat, File file, String caption, {File? thumbnail}) => _track(() async {
         await ensureOpen();
         await td.call({'@type': 'getChat', 'chat_id': chat});
         final m = await td.call({
@@ -436,6 +436,13 @@ class TelegramCloud {
             'document': {
               '@type': 'inputDocument',
               'document': {'@type': 'inputFileLocal', 'path': file.path},
+              if (thumbnail != null)
+                'thumbnail': {
+                  '@type': 'inputThumbnail',
+                  'thumbnail': {'@type': 'inputFileLocal', 'path': thumbnail.path},
+                  'width': 0,
+                  'height': 0,
+                },
               'disable_content_type_detection': true,
             },
             'caption': {'@type': 'formattedText', 'text': caption},
