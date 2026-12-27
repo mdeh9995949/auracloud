@@ -9,7 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../main.dart' show ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
+import '../main.dart' show HistoryScreen, ImagePreview, SettingsScreen, cloud, fileIcon, shareLocalFile;
 import '../services/backup_service.dart';
 import '../services/drive_upload.dart';
 import '../services/security_service.dart';
@@ -213,7 +213,7 @@ class _DriveHomeState extends State<DriveHome> {
         grid = p.getBool('drive_grid') ?? false;
         columns = p.getInt('drive_cols') ?? 3;
         pins = (p.getStringList('drive_pins') ?? const []).toSet();
-        tab = p.getInt('drive_tab') ?? 0;
+        tab = p.getInt('drive_tab2') ?? 2; // 0 files, 1 photos, 2 home
         sortBy = p.getString('drive_sort') ?? 'new';
         byMonth = p.getBool('drive_by_month') ?? false;
         askLarge = p.getBool('drive_ask_large') ?? true;
@@ -1767,7 +1767,9 @@ class _DriveHomeState extends State<DriveHome> {
         : all.where((i) => i.name.toLowerCase().contains(words) || i.folder.toLowerCase().contains(words)).toList();
     final results = _filter(shown);
     final total = _filter(shown).fold<int>(0, (sum, i) => sum + i.size);
-    final atRoot = folder.isEmpty || tab == 1;
+    final atRoot = folder.isEmpty || tab != 0;
+    // searching or filtering from Home shows the plain file list
+    final home = tab == 2 && view.isEmpty && !filtered && !favoritesOnly && query == null;
     final viewName = const {'ar': 'Archive', 'hd': 'Hidden', 'tr': 'Trash'}[view];
     return PopScope(
       canPop: atRoot && view.isEmpty && selected.isEmpty && query == null && !filtered,
@@ -1912,7 +1914,7 @@ class _DriveHomeState extends State<DriveHome> {
               ]),
             ),
           _backupCard(),
-          _summary(results, total),
+          if (!home) _summary(results, total),
           if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
             _breadcrumb(),
           if (filtered)
@@ -1932,35 +1934,172 @@ class _DriveHomeState extends State<DriveHome> {
                 child: CustomScrollView(
                 key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large/$recent'),
                 physics: const AlwaysScrollableScrollPhysics(),
-                slivers: tab == 0 ? _fileSlivers(results, searching: words.isNotEmpty || filtered) : _photoSlivers(results),
+                slivers: home
+                    ? _homeSlivers(all)
+                    : tab == 1
+                        ? _photoSlivers(results)
+                        : _fileSlivers(results, searching: words.isNotEmpty || filtered || tab == 2),
               ),
               ),
             ),
           ),
         ]),
-        bottomNavigationBar: view.isNotEmpty ? null : NavigationBar(
-          selectedIndex: tab,
-          onDestinationSelected: (i) {
-            if (i == tab) {
-              final list = PrimaryScrollController.maybeOf(context);
-              if (list != null && list.hasClients) {
-                list.animateTo(0, duration: const Duration(milliseconds: 400), curve: Curves.easeOut);
-              }
-              return;
-            }
-            setState(() {
-              tab = i;
-              selected.clear();
-            });
-            SharedPreferences.getInstance().then((p) => p.setInt('drive_tab', i));
-          },
-          destinations: const [
-            NavigationDestination(icon: Icon(Icons.folder), label: 'Files'),
-            NavigationDestination(icon: Icon(Icons.photo_library), label: 'Photos'),
-          ],
-        ),
+        bottomNavigationBar: view.isNotEmpty
+            ? null
+            : SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(30),
+                    child: MediaQuery.removePadding(context: context, removeBottom: true, child: _navigation()),
+                  ),
+                ),
+              ),
       ),
     );
+  }
+
+  static const _tabs = [2, 0, 1]; // the order in the bar: Home, Files, Photos
+
+  Widget _navigation() => NavigationBar(
+        selectedIndex: _tabs.indexOf(tab),
+        onDestinationSelected: (i) {
+          if (i == 3) {
+            Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
+            return;
+          }
+          final t = _tabs[i];
+          if (t == tab) {
+            final list = PrimaryScrollController.maybeOf(context);
+            if (list != null && list.hasClients) {
+              list.animateTo(0, duration: const Duration(milliseconds: 400), curve: Curves.easeOut);
+            }
+            if (favoritesOnly || filtered) {
+              _clearFilters();
+              setState(() => favoritesOnly = false);
+            }
+            return;
+          }
+          setState(() {
+            tab = t;
+            favoritesOnly = false;
+            selected.clear();
+          });
+          SharedPreferences.getInstance().then((p) => p.setInt('drive_tab2', t));
+        },
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded), label: 'Home'),
+          NavigationDestination(icon: Icon(Icons.folder_outlined), selectedIcon: Icon(Icons.folder_rounded), label: 'Files'),
+          NavigationDestination(icon: Icon(Icons.photo_library_outlined), selectedIcon: Icon(Icons.photo_library), label: 'Gallery'),
+          NavigationDestination(icon: Icon(Icons.settings_outlined), label: 'Settings'),
+        ],
+      );
+
+  static const _kindIcons = {
+    'Videos': Icons.movie_rounded,
+    'Photos': Icons.image_rounded,
+    'Audio': Icons.music_note_rounded,
+    'Documents': Icons.description_rounded,
+    'Apps': Icons.apps_rounded,
+    'Archives': Icons.folder_zip_rounded,
+    'Other files': Icons.insert_drive_file_rounded,
+  };
+
+  Widget _panel(List<Widget> children) => SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+          child: Material(
+            color: Theme.of(context).navigationBarTheme.backgroundColor,
+            borderRadius: BorderRadius.circular(24),
+            clipBehavior: Clip.antiAlias,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+          ),
+        ),
+      );
+
+  Widget _row(IconData icon, Color color, String title, String detail, VoidCallback onTap) => ListTile(
+        leading: Container(
+          width: 44,
+          height: 44,
+          decoration: BoxDecoration(color: color.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(14)),
+          child: Icon(icon, color: color),
+        ),
+        title: Text(title),
+        subtitle: Text(detail),
+        trailing: const Icon(Icons.chevron_right_rounded),
+        onTap: onTap,
+      );
+
+  /// Home: the newest media, what takes the space, and the special places.
+  List<Widget> _homeSlivers(List<_Item> all) {
+    final text = Theme.of(context).textTheme;
+    final latest = all.where((i) => i.isMedia).toList()..sort((a, b) => b.messages[0]!.compareTo(a.messages[0]!));
+    final recentItems = latest.take(15).toList();
+    final count = <String, int>{}, size = <String, int>{};
+    var total = 0;
+    for (final i in all) {
+      final k = _kindOf(i);
+      count[k] = (count[k] ?? 0) + 1;
+      size[k] = (size[k] ?? 0) + i.size;
+      total += i.size;
+    }
+    final kinds = size.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
+    Color colorOf(String k) => _kindColors[k] ?? _folderColors[3 + k.length % 2];
+    Widget heading(String title) => SliverToBoxAdapter(
+          child: Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 4), child: Text(title, style: text.titleMedium)),
+        );
+
+    return [
+      if (error != null) SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.all(16), child: Text(error!))),
+      if (recentItems.isNotEmpty) ...[
+        heading('Recent'),
+        SliverToBoxAdapter(
+          child: SizedBox(
+            height: 150,
+            child: ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              scrollDirection: Axis.horizontal,
+              itemCount: recentItems.length,
+              itemBuilder: (_, i) => Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: SizedBox(width: 118, child: _gridTile(recentItems[i], recentItems, name: true)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+      heading('Storage'),
+      _panel([
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: _summary(all, total),
+        ),
+        for (final k in kinds)
+          _row(_kindIcons[k]!, colorOf(k), k, '${count[k]} files, ${mb(size[k]!)}', () => setState(() {
+                kind = k;
+                tab = 0;
+                selected.clear();
+              })),
+      ]),
+      _panel([
+        _row(Icons.star_rounded, _folderColors[2], 'Favorites', 'Files you starred', () => setState(() {
+              tab = 0;
+              favoritesOnly = true;
+              selected.clear();
+            })),
+        _row(Icons.offline_pin_rounded, _folderColors[1], 'Offline files', 'Open without internet',
+            () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
+        _row(Icons.archive_rounded, _folderColors[4], 'Archive', 'Kept out of the main lists', () => _show('ar')),
+        _row(Icons.visibility_off_rounded, _folderColors[0], 'Hidden', 'Only visible here', _openHidden),
+        _row(Icons.swap_vert_rounded, _folderColors[1], 'Transfer history', 'Uploads and downloads',
+            () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
+        _row(Icons.delete_rounded, _folderColors[3], 'Trash', 'Restore or delete forever', () => _show('tr')),
+      ]),
+      const SliverToBoxAdapter(child: SizedBox(height: 80)),
+    ];
   }
 }
 
