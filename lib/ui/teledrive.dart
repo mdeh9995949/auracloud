@@ -214,6 +214,7 @@ class _DriveHomeState extends State<DriveHome> {
         pins = (p.getStringList('drive_pins') ?? const []).toSet();
         tab = p.getInt('drive_tab') ?? 0;
         sortBy = p.getString('drive_sort') ?? 'new';
+        byMonth = p.getBool('drive_by_month') ?? false;
       });
     });
     backingUp = BackupService.status.value.running;
@@ -523,13 +524,16 @@ class _DriveHomeState extends State<DriveHome> {
         selected.clear();
       });
 
-  static String _kindOf(_Item i) => i.mime.startsWith('image/')
-      ? 'Photos'
-      : i.mime.startsWith('video/')
-          ? 'Videos'
-          : i.mime.startsWith('audio/')
-              ? 'Audio'
-              : 'Other files';
+  static String _kindOf(_Item i) {
+    if (i.mime.startsWith('image/')) return 'Photos';
+    if (i.mime.startsWith('video/')) return 'Videos';
+    if (i.mime.startsWith('audio/')) return 'Audio';
+    final ext = i.name.split('.').last.toLowerCase();
+    if (const {'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt'}.contains(ext)) return 'Documents';
+    if (ext == 'apk') return 'Apps';
+    if (const {'zip', 'rar', '7z', 'tar', 'gz'}.contains(ext)) return 'Archives';
+    return 'Other files';
+  }
 
   static String _monthOf(_Item i) {
     final t = DateTime.fromMillisecondsSinceEpoch(i.modified);
@@ -587,6 +591,38 @@ class _DriveHomeState extends State<DriveHome> {
     });
   }
   bool grid = false;
+  bool byMonth = false;
+
+  Future<void> _toggleByMonth() async {
+    setState(() => byMonth = !byMonth);
+    await (await SharedPreferences.getInstance()).setBool('drive_by_month', byMonth);
+  }
+
+  /// Runs a selection action on just [item], for the photo viewer.
+  Future<void> _onOne(_Item item, Future<void> Function() action) async {
+    selected
+      ..clear()
+      ..add(item.id);
+    await action();
+    if (mounted) setState(selected.clear);
+  }
+
+  /// "AuraCloud › DCIM › Screenshots": tap a part to jump there.
+  Widget _breadcrumb() {
+    final parts = folder.split('/');
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      reverse: true,
+      child: Row(children: [
+        TextButton(onPressed: () => setState(() => folder = ''), child: const Text('AuraCloud')),
+        for (var i = 0; i < parts.length; i++) ...[
+          const Text('›'),
+          TextButton(onPressed: () => setState(() => folder = parts.take(i + 1).join('/')), child: Text(parts[i])),
+        ],
+      ]),
+    );
+  }
+
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
   Future<void> _setGrid() async {
@@ -716,15 +752,7 @@ class _DriveHomeState extends State<DriveHome> {
   void _showStorage(List<_Item> all) {
     final count = <String, int>{}, size = <String, int>{};
     for (final i in all) {
-      final kind = i.mime.startsWith('image/')
-          ? 'Photos'
-          : i.mime.startsWith('video/')
-              ? 'Videos'
-              : i.mime.startsWith('audio/')
-                  ? 'Audio'
-                  : i.name.toLowerCase().endsWith('.apk')
-                      ? 'Apps'
-                      : 'Other files';
+      final kind = _kindOf(i);
       count[kind] = (count[kind] ?? 0) + 1;
       size[kind] = (size[kind] ?? 0) + i.size;
     }
@@ -1277,6 +1305,7 @@ class _DriveHomeState extends State<DriveHome> {
       ..sort((a, b) {
         final pa = pins.contains('$prefix$a'), pb = pins.contains('$prefix$b');
         if (pa != pb) return pa ? -1 : 1;
+        if (sortBy == 'size') return sizes[b]!.compareTo(sizes[a]!);
         return a.toLowerCase().compareTo(b.toLowerCase());
       });
     if (sortBy == 'old') files.sort((a, b) => a.modified.compareTo(b.modified));
@@ -1324,7 +1353,7 @@ class _DriveHomeState extends State<DriveHome> {
     final days = <String, List<_Item>>{};
     for (final item in all.where((i) => i.isMedia && (!favoritesOnly || i.favorite))) {
       final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
-      (days['${t.day}/${t.month}/${t.year}'] ??= []).add(item);
+      (days[byMonth ? '${t.month}/${t.year}' : '${t.day}/${t.month}/${t.year}'] ??= []).add(item);
     }
     listed = all.where((i) => i.isMedia && (!favoritesOnly || i.favorite)).toList();
     return [
@@ -1419,6 +1448,8 @@ class _DriveHomeState extends State<DriveHome> {
                     duplicates = true;
                     selected.clear();
                   });
+                } else if (v == 'bymonth') {
+                  _toggleByMonth();
                 } else if (v == 'sort') {
                   _pickSort();
                 } else if (v == 'grid') {
@@ -1443,6 +1474,7 @@ class _DriveHomeState extends State<DriveHome> {
                 const PopupMenuItem(value: 'type', child: Text('Filter by type')),
                 const PopupMenuItem(value: 'month', child: Text('Go to month')),
                 const PopupMenuItem(value: 'dups', child: Text('Find duplicates')),
+                if (tab == 1) PopupMenuItem(value: 'bymonth', child: Text(byMonth ? 'Group by day' : 'Group by month')),
                 if (tab == 0) const PopupMenuItem(value: 'sort', child: Text('Sort by…')),
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 const PopupMenuItem(value: 'space', child: Text('Free up space')),
@@ -1486,6 +1518,8 @@ class _DriveHomeState extends State<DriveHome> {
                       '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
             ),
           ),
+          if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
+            _breadcrumb(),
           if (filtered)
             Wrap(spacing: 8, children: [
               InputChip(
@@ -1610,6 +1644,26 @@ class _ViewerState extends State<_Viewer> {
     }
   }
 
+  /// Rename, move, download and "open with", without leaving the viewer.
+  Future<void> _more(String action) async {
+    final i = item;
+    try {
+      if (action == 'phone') {
+        await widget.home._onOne(i, widget.home._downloadSelected);
+      } else if (action == 'rename') {
+        await widget.home._onOne(i, widget.home._rename);
+      } else if (action == 'move') {
+        await widget.home._onOne(i, widget.home._move);
+      } else {
+        final r = await OpenFilex.open((await _file(i)).path, type: i.mime.isEmpty ? null : i.mime);
+        if (r.type != ResultType.done) toast('Cannot open: ${r.message}');
+      }
+    } catch (e) {
+      toast('$e');
+    }
+    if (mounted) setState(() {});
+  }
+
   void _info() {
     final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
     showDialog<void>(
@@ -1677,14 +1731,24 @@ class _ViewerState extends State<_Viewer> {
             IconButton(icon: const Icon(Icons.share), tooltip: 'Share', onPressed: _share),
             IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: item.box == 'tr' ? null : _trash),
             PopupMenuButton<String>(
-              onSelected: (v) => v == 'info'
-                  ? _info()
-                  : v == 'slides'
-                      ? _slideshow()
-                      : _offline(),
+              onSelected: (v) {
+                if (v == 'info') {
+                  _info();
+                } else if (v == 'slides') {
+                  _slideshow();
+                } else if (v == 'offline') {
+                  _offline();
+                } else {
+                  _more(v);
+                }
+              },
               itemBuilder: (_) => [
                 PopupMenuItem(value: 'slides', child: Text(slides == null ? 'Slideshow' : 'Stop slideshow')),
+                const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
                 const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
+                if (item.box.isEmpty) const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                if (item.box.isEmpty) const PopupMenuItem(value: 'move', child: Text('Move to folder')),
+                const PopupMenuItem(value: 'open', child: Text('Open with…')),
                 const PopupMenuItem(value: 'info', child: Text('Details')),
               ],
             ),
