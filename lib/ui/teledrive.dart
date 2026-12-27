@@ -891,6 +891,90 @@ class _DriveHomeState extends State<DriveHome> {
     await _repath(path, '$into/${path.split('/').last}');
   }
 
+  static const _kindColors = {
+    'Photos': Color(0xFF8B7CFF),
+    'Videos': Color(0xFF2FC5A8),
+    'Audio': Color(0xFFF2B44C),
+  };
+  static const _folderColors = [
+    Color(0xFF8B7CFF), Color(0xFF2FC5A8), Color(0xFFF2B44C), Color(0xFFEF6F8E), Color(0xFF4DA8F0),
+  ];
+
+  /// Total size with a bar showing what takes the space. Tap for the figures.
+  Widget _summary(List<_Item> all, int total) {
+    final text = Theme.of(context).textTheme;
+    final size = <String, int>{};
+    for (final i in all) {
+      size[_kindOf(i)] = (size[_kindOf(i)] ?? 0) + i.size;
+    }
+    final kinds = size.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: InkWell(
+        onTap: () => _showStorage(all),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
+            Text(mb(total), style: text.headlineMedium?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(width: 10),
+            Expanded(child: Text('${all.length} files${loading ? ', updating…' : ''}', style: text.bodyMedium)),
+          ]),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: SizedBox(
+              height: 10,
+              child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                for (final k in kinds)
+                  Expanded(
+                    flex: total == 0 ? 1 : (size[k]! * 1000 ~/ total).clamp(8, 1000),
+                    child: ColoredBox(color: _kindColors[k] ?? const Color(0xFF6E6A8F)),
+                  ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(spacing: 14, children: [
+            for (final k in kinds.take(3))
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.circle, size: 9, color: _kindColors[k] ?? const Color(0xFF6E6A8F)),
+                const SizedBox(width: 4),
+                Text(k, style: text.bodySmall),
+              ]),
+          ]),
+          if (error != null) Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          if (_drive.locked > 0) Text('${_drive.locked} encrypted files are not shown', style: text.bodySmall),
+        ]),
+      ),
+    );
+  }
+
+  Widget _folderCard(String name, String path, int count, int size) {
+    final color = _folderColors[name.codeUnits.fold<int>(0, (a, b) => a + b) % _folderColors.length];
+    final text = Theme.of(context).textTheme;
+    return Material(
+      color: color.withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => setState(() => folder = path),
+        onLongPress: () => _folderMenu(path),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Icon(Icons.folder_rounded, size: 38, color: color),
+              const Spacer(),
+              if (pins.contains(path)) Icon(Icons.push_pin, size: 18, color: color),
+            ]),
+            const Spacer(),
+            Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+            Text('$count files, ${mb(size)}', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodySmall),
+          ]),
+        ),
+      ),
+    );
+  }
+
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
   Future<void> _setGrid() async {
@@ -1587,21 +1671,22 @@ class _DriveHomeState extends State<DriveHome> {
     if (sortBy == 'name') files.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     if (sortBy == 'size') files.sort((a, b) => b.size.compareTo(a.size));
     listed = files;
-    final rows = grid ? names.length : names.length + files.length;
+    final rows = grid ? 0 : files.length;
     return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        sliver: SliverGrid(
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2, mainAxisSpacing: 10, crossAxisSpacing: 10, mainAxisExtent: 124),
+          delegate: SliverChildBuilderDelegate(childCount: names.length, (_, i) {
+            final name = names[i];
+            return _folderCard(name, '$prefix$name', subfolders[name]!, sizes[name]!);
+          }),
+        ),
+      ),
       SliverList(
         delegate: SliverChildBuilderDelegate(childCount: rows, (_, i) {
-          if (i < names.length) {
-            return ListTile(
-              leading: Icon(pins.contains('$prefix${names[i]}') ? Icons.folder_special : Icons.folder, size: 40),
-              onLongPress: () => _folderMenu('$prefix${names[i]}'),
-              title: Text(names[i]),
-              subtitle: Text(mb(sizes[names[i]]!)),
-              trailing: Text('${subfolders[names[i]]}'),
-              onTap: () => setState(() => folder = '$prefix${names[i]}'),
-            );
-          }
-          final item = files[i - names.length];
+          final item = files[i];
           return ListTile(
             leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
             title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -1808,15 +1893,7 @@ class _DriveHomeState extends State<DriveHome> {
               ]),
             ),
           _backupCard(),
-          Padding(
-            padding: const EdgeInsets.all(8),
-            child: InkWell(
-              onTap: () => _showStorage(results),
-              child: Text(error ??
-                  '${results.length} files · ${mb(total)}${loading ? ' · updating…' : ''}'
-                      '${_drive.locked == 0 ? '' : ' · ${_drive.locked} encrypted, not shown'}'),
-            ),
-          ),
+          _summary(results, total),
           if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
             _breadcrumb(),
           if (filtered)
