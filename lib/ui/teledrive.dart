@@ -623,6 +623,95 @@ class _DriveHomeState extends State<DriveHome> {
     );
   }
 
+  /// Selects these files (up to 50), e.g. everything under one date.
+  void _selectAll(List<_Item> list) => setState(() {
+        selected
+          ..clear()
+          ..addAll(list.take(50).map((i) => i.id));
+        if (list.length > 50) toast('Selected the first 50 of ${list.length}');
+      });
+
+  /// Fills the gap between the first and last selected file, in the order shown.
+  void _selectBetween() {
+    final marked = [for (var i = 0; i < listed.length; i++) if (selected.contains(listed[i].id)) i];
+    if (marked.length < 2) {
+      toast('First select the two ends of the range');
+      return;
+    }
+    _selectAll(listed.sublist(marked.first, marked.last + 1));
+  }
+
+  /// Counts photos in the backup albums that are not in the cloud yet. Changes nothing.
+  Future<void> _checkPending() async {
+    final progress = ValueNotifier<String>('Checking…');
+    final nav = Navigator.of(context, rootNavigator: true);
+    var stop = false, open = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: ValueListenableBuilder(valueListenable: progress, builder: (_, text, __) => Text(text)),
+          actions: [
+            TextButton(
+              onPressed: () {
+                stop = true;
+                open = false;
+                nav.pop();
+              },
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final lines = <String>[];
+    var total = 0;
+    String? problem;
+    try {
+      final index = await DriveIndex.load();
+      if (index == null) throw StateError('Wait until the list has finished loading, then try again.');
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final on = (prefs.getStringList('backup_albums') ?? const []).toSet();
+      final done = (prefs.getStringList('backed_up_ids') ?? const []).toSet();
+      if (on.isEmpty) throw StateError('No album is switched on in Settings.');
+      for (final album in await BackupService(cloud).albums()) {
+        if (!on.contains(album.id)) continue;
+        var waiting = 0;
+        for (var page = 0; !stop; page++) {
+          progress.value = 'Checking ${album.name}…';
+          final batch = await album.getAssetListPaged(page: page, size: 200);
+          if (batch.isEmpty) break;
+          for (final asset in batch) {
+            if (done.contains(asset.id)) continue;
+            final title = await asset.titleAsync;
+            if (!index.has(title, modified: asset.modifiedDateTime.millisecondsSinceEpoch)) waiting++;
+          }
+        }
+        lines.add('${album.name}: $waiting');
+        total += waiting;
+      }
+    } catch (e) {
+      problem = '$e';
+    }
+    if (open) nav.pop();
+    if (stop || !mounted) return;
+    final start = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(problem != null ? 'Could not check' : total == 0 ? 'Everything is backed up' : '$total not backed up yet'),
+        content: SingleChildScrollView(child: Text(problem ?? lines.join('\n'))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+          if (total > 0 && problem == null) FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Back up now')),
+        ],
+      ),
+    );
+    if (start == true) await _backupNow();
+  }
+
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
   Future<void> _setGrid() async {
@@ -1042,7 +1131,11 @@ class _DriveHomeState extends State<DriveHome> {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'first50'
+          onSelected: (v) => v == 'between'
+              ? _selectBetween()
+              : v == 'details'
+              ? _showStorage(_chosen)
+              : v == 'first50'
               ? setState(() => selected.addAll(listed.take(selected.length < 50 ? 50 - selected.length : 0).map((i) => i.id)))
               : v == 'offline'
               ? _offlineSelected()
@@ -1055,6 +1148,8 @@ class _DriveHomeState extends State<DriveHome> {
                       : _mark(v, true),
           itemBuilder: (_) => [
             const PopupMenuItem(value: 'first50', child: Text('Select first 50')),
+            const PopupMenuItem(value: 'between', child: Text('Select range')),
+            const PopupMenuItem(value: 'details', child: Text('Selection details')),
             const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
             const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
             if (view.isEmpty && selected.length == 1) const PopupMenuItem(value: 'rename', child: Text('Rename')),
@@ -1362,7 +1457,14 @@ class _DriveHomeState extends State<DriveHome> {
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
-            child: Text(day.key, style: Theme.of(context).textTheme.titleMedium),
+            child: InkWell(
+              onTap: () => _selectAll(day.value),
+              child: Row(children: [
+                Text(day.key, style: Theme.of(context).textTheme.titleMedium),
+                const Spacer(),
+                Text('Select ${day.value.length}', style: Theme.of(context).textTheme.bodySmall),
+              ]),
+            ),
           ),
         ),
         SliverGrid(
@@ -1448,6 +1550,8 @@ class _DriveHomeState extends State<DriveHome> {
                     duplicates = true;
                     selected.clear();
                   });
+                } else if (v == 'pending') {
+                  _checkPending();
                 } else if (v == 'bymonth') {
                   _toggleByMonth();
                 } else if (v == 'sort') {
@@ -1468,6 +1572,7 @@ class _DriveHomeState extends State<DriveHome> {
               },
               itemBuilder: (_) => [
                 const PopupMenuItem(value: 'backup', child: Text('Back up now')),
+                const PopupMenuItem(value: 'pending', child: Text('What is not backed up?')),
                 const PopupMenuItem(value: 'recent', child: Text('Recently added')),
                 const PopupMenuItem(value: 'large', child: Text('Large files')),
                 PopupMenuItem(value: 'cols', child: Text('Grid size: $columns')),
@@ -1546,6 +1651,13 @@ class _DriveHomeState extends State<DriveHome> {
         bottomNavigationBar: view.isNotEmpty ? null : NavigationBar(
           selectedIndex: tab,
           onDestinationSelected: (i) {
+            if (i == tab) {
+              final list = PrimaryScrollController.maybeOf(context);
+              if (list != null && list.hasClients) {
+                list.animateTo(0, duration: const Duration(milliseconds: 400), curve: Curves.easeOut);
+              }
+              return;
+            }
             setState(() {
               tab = i;
               selected.clear();
