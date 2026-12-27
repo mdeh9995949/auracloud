@@ -18,6 +18,7 @@ import 'ui/common.dart';
 import 'ui/faces_screen.dart';
 import 'ui/favorites.dart';
 import 'ui/gallery_screen.dart';
+import 'ui/mascot.dart';
 import 'ui/offline.dart';
 import 'ui/teledrive.dart';
 
@@ -1254,6 +1255,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ValueListenableBuilder(valueListenable: BackupService.status, builder: (_, s, __) => _backupPanel(s)),
           ListTile(leading: const Icon(Icons.restart_alt), title: const Text('Back up everything again'), subtitle: const Text('Use this if files were deleted from the cloud'), onTap: _resetBackupHistory),
+          ListTile(
+            leading: const AuraCloudMascotIcon(size: 36),
+            title: const Text('Mascot'),
+            subtitle: const Text('Colors, face and motion'),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MascotScreen())),
+          ),
           const BackupOptions(),
           const Divider(),
           ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
