@@ -441,12 +441,18 @@ class _DriveHomeState extends State<DriveHome> {
       'pin': pins.contains(path) ? 'Unpin folder' : 'Pin to the top',
       'details': 'Folder details',
       'select': 'Open and select its files (up to 50)',
+      if (view.isEmpty) 'rename': 'Rename folder',
+      if (view.isEmpty) 'move': 'Move folder into…',
     });
     if (choice == null || !mounted) return;
     final inside = _drive.byId.values
         .where((i) => i.box == view && _visible(i) && (i.folder == path || i.folder.startsWith('$path/')))
         .toList();
-    if (choice == 'pin') {
+    if (choice == 'rename') {
+      await _renameFolder(path);
+    } else if (choice == 'move') {
+      await _moveFolder(path);
+    } else if (choice == 'pin') {
       await _togglePin(path);
     } else if (choice == 'details') {
       _showStorage(inside);
@@ -793,6 +799,96 @@ class _DriveHomeState extends State<DriveHome> {
     await Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => _Viewer(this, photos.take(200).toList(), 0, autoPlay: true)));
     if (mounted) setState(() {});
+  }
+
+  bool stopFolder = false;
+
+  /// Gives a whole folder a new path by editing each file's caption, sub-folders included.
+  /// At most 500 files per run; running it again on what is left finishes the job.
+  Future<void> _repath(String from, String to) async {
+    if (uploading != null || loading) {
+      toast('Wait until the list has finished updating');
+      return;
+    }
+    if (to == from || to.startsWith('$from/')) {
+      toast('A folder cannot go inside itself');
+      return;
+    }
+    if (_drive.privatePaths.any((p) => to == p || to.startsWith('$p/'))) {
+      toast('That is a hidden or trashed folder');
+      return;
+    }
+    // archived, hidden and trashed files of the folder move too, so none are left behind
+    final all = _drive.byId.values.where((i) => _visible(i) && (i.folder == from || i.folder.startsWith('$from/'))).toList();
+    final batch = all.take(500).toList();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Change ${batch.length} file${batch.length == 1 ? '' : 's'}?'),
+        content: Text('From: $from\nTo: $to\n\nKeep the app open until it finishes.'
+            '${all.length > batch.length ? '\n\n${all.length} files in total. Run this again for the rest.' : ''}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Start')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final ids = <String, String>{}; // new path -> existing folder id
+    for (final id in _drive.folders.keys) {
+      if (!_private(id)) ids[_pathOf(id)] = id;
+    }
+    stopFolder = false;
+    var done = 0, skipped = 0;
+    try {
+      await cloud.ensureOpen();
+      for (final item in batch) {
+        if (stopFolder || !mounted) break;
+        setState(() => uploading = 'Changing folder: ${done + skipped + 1} of ${batch.length}');
+        final path = '$to${item.folder.substring(from.length)}';
+        for (var attempt = 0;; attempt++) {
+          try {
+            await _setMark(item, {'p': path, 'fid': ids[path]});
+            done++;
+            break;
+          } on StateError {
+            skipped++;
+            break;
+          } catch (e) {
+            // Telegram asks to slow down when many edits come at once
+            final wait = RegExp(r'retry after (\d+)').firstMatch('$e');
+            if (wait == null || attempt >= 3 || stopFolder) rethrow;
+            await Future<void>.delayed(Duration(seconds: int.parse(wait[1]!) + 1));
+          }
+        }
+        if (done % 50 == 0) await _drive.save();
+      }
+      toast('Changed $done of ${all.length} files${skipped == 0 ? '' : ' · $skipped could not be changed'}');
+    } catch (e) {
+      toast('Stopped after $done files: $e');
+    }
+    try {
+      await _drive.save();
+    } catch (_) {}
+    if (mounted) setState(() => uploading = null);
+  }
+
+  Future<void> _renameFolder(String path) async {
+    final slash = path.lastIndexOf('/');
+    final old = path.substring(slash + 1);
+    final name = await _ask('Rename folder', old);
+    if (name == null || name.isEmpty || name == old || !mounted) return;
+    if (name.contains('/')) {
+      toast('A name cannot contain "/"');
+      return;
+    }
+    await _repath(path, slash < 0 ? name : '${path.substring(0, slash)}/$name');
+  }
+
+  Future<void> _moveFolder(String path) async {
+    final into = await _pickFolder('Move folder into');
+    if (into == null || !mounted) return;
+    await _repath(path, '$into/${path.split('/').last}');
   }
 
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
@@ -1699,6 +1795,8 @@ class _DriveHomeState extends State<DriveHome> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Row(children: [
                 Expanded(child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
+                if (uploading!.startsWith('Changing folder'))
+                  TextButton(onPressed: () => stopFolder = true, child: const Text('Stop')),
                 if (uploading!.startsWith('Uploading'))
                   TextButton(
                     onPressed: () {
