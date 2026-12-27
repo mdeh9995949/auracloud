@@ -215,6 +215,7 @@ class _DriveHomeState extends State<DriveHome> {
         tab = p.getInt('drive_tab') ?? 0;
         sortBy = p.getString('drive_sort') ?? 'new';
         byMonth = p.getBool('drive_by_month') ?? false;
+        askLarge = p.getBool('drive_ask_large') ?? true;
       });
     });
     backingUp = BackupService.status.value.running;
@@ -554,7 +555,7 @@ class _DriveHomeState extends State<DriveHome> {
       out = [for (final i in out) if (i.hash != null && !seen.add('${i.hash}|${i.size}')) i];
     }
     if (kind != null) out = out.where((i) => _kindOf(i) == kind).toList();
-    if (month != null) out = out.where((i) => _monthOf(i) == month).toList();
+    if (month != null) out = out.where((i) => _monthOf(i) == month || _monthOf(i).endsWith('/$month')).toList();
     if (large) out = out.where((i) => i.size >= 50 * 1024 * 1024).toList()..sort((a, b) => b.size.compareTo(a.size));
     return out;
   }
@@ -710,6 +711,88 @@ class _DriveHomeState extends State<DriveHome> {
       ),
     );
     if (start == true) await _backupNow();
+  }
+
+  bool askLarge = true;
+
+  Future<void> _toggleAskLarge() async {
+    setState(() => askLarge = !askLarge);
+    toast(askLarge ? 'Will ask before files over 50 MB' : 'Will no longer ask');
+    await (await SharedPreferences.getInstance()).setBool('drive_ask_large', askLarge);
+  }
+
+  /// False if the user does not want a big download. Files already on the phone never ask.
+  Future<bool> _confirmLarge(_Item item) async {
+    if (!askLarge || item.size < 50 * 1024 * 1024 || !item.complete) return true;
+    if (item.parts == 1) {
+      final id = (await _lookup(item.messages[0]!)).file;
+      final f = await cloud.td.call({'@type': 'getFile', 'file_id': id});
+      if (f['local']?['is_downloading_completed'] == true) return true;
+    }
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Download ${mb(item.size)}?'),
+        content: Text(item.name),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Download')),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  Future<void> _biggestFolders(List<_Item> all) async {
+    final size = <String, int>{};
+    for (final i in all) {
+      if (i.folder.isNotEmpty) size[i.folder] = (size[i.folder] ?? 0) + i.size;
+    }
+    final names = size.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
+    final picked = await _choose({for (final n in names.take(20)) n: '$n  (${mb(size[n]!)})'});
+    if (picked != null) _goTo(picked);
+  }
+
+  Future<void> _byYear(List<_Item> all) async {
+    final count = <int, int>{}, size = <int, int>{};
+    for (final i in all) {
+      final year = DateTime.fromMillisecondsSinceEpoch(i.modified).year;
+      count[year] = (count[year] ?? 0) + 1;
+      size[year] = (size[year] ?? 0) + i.size;
+    }
+    final years = count.keys.toList()..sort((a, b) => b.compareTo(a));
+    final picked = await _choose({for (final y in years) '$y': '$y  ·  ${count[y]} files  ·  ${mb(size[y]!)}'});
+    if (picked == null || !mounted) return;
+    setState(() {
+      month = picked;
+      selected.clear();
+    });
+  }
+
+  /// Shows a folder in the Files tab, leaving search and filters.
+  void _goTo(String path) => setState(() {
+        tab = 0;
+        folder = path;
+        query = null;
+        kind = null;
+        month = null;
+        duplicates = false;
+        large = false;
+        recent = false;
+        favoritesOnly = false;
+        selected.clear();
+      });
+
+  Future<void> _shuffle(List<_Item> all) async {
+    final photos = all.where((i) => i.mime.startsWith('image/')).toList()..shuffle();
+    if (photos.isEmpty) {
+      toast('No photos here');
+      return;
+    }
+    await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => _Viewer(this, photos.take(200).toList(), 0, autoPlay: true)));
+    if (mounted) setState(() {});
   }
 
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
@@ -1254,6 +1337,7 @@ class _DriveHomeState extends State<DriveHome> {
   Future<File?> _fetchShowingProgress(_Item item) async {
     final saved = await offlineCopy(item.id);
     if (saved != null) return saved;
+    if (!await _confirmLarge(item)) return null;
     if (!mounted) return null;
     final progress = ValueNotifier<double>(0);
     final nav = Navigator.of(context, rootNavigator: true);
@@ -1550,6 +1634,14 @@ class _DriveHomeState extends State<DriveHome> {
                     duplicates = true;
                     selected.clear();
                   });
+                } else if (v == 'shuffle') {
+                  _shuffle(shown);
+                } else if (v == 'years') {
+                  _byYear(shown);
+                } else if (v == 'folders') {
+                  _biggestFolders(shown);
+                } else if (v == 'ask') {
+                  _toggleAskLarge();
                 } else if (v == 'pending') {
                   _checkPending();
                 } else if (v == 'bymonth') {
@@ -1575,6 +1667,10 @@ class _DriveHomeState extends State<DriveHome> {
                 const PopupMenuItem(value: 'pending', child: Text('What is not backed up?')),
                 const PopupMenuItem(value: 'recent', child: Text('Recently added')),
                 const PopupMenuItem(value: 'large', child: Text('Large files')),
+                const PopupMenuItem(value: 'folders', child: Text('Biggest folders')),
+                const PopupMenuItem(value: 'years', child: Text('By year')),
+                const PopupMenuItem(value: 'shuffle', child: Text('Shuffle slideshow')),
+                CheckedPopupMenuItem(value: 'ask', checked: askLarge, child: const Text('Ask before big downloads')),
                 PopupMenuItem(value: 'cols', child: Text('Grid size: $columns')),
                 const PopupMenuItem(value: 'type', child: Text('Filter by type')),
                 const PopupMenuItem(value: 'month', child: Text('Go to month')),
@@ -1679,7 +1775,8 @@ class _Viewer extends StatefulWidget {
   final _DriveHomeState home;
   final List<_Item> items;
   final int start;
-  const _Viewer(this.home, this.items, this.start);
+  final bool autoPlay;
+  const _Viewer(this.home, this.items, this.start, {this.autoPlay = false});
   @override
   State<_Viewer> createState() => _ViewerState();
 }
@@ -1712,6 +1809,16 @@ class _ViewerState extends State<_Viewer> {
   }
 
   _Item get item => widget.items[index];
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoPlay) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _slideshow();
+      });
+    }
+  }
 
   Future<File> _file(_Item i) => files[i.id] ??= widget.home._fetch(i);
 
@@ -1780,10 +1887,23 @@ class _ViewerState extends State<_Viewer> {
     final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
     showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('Details'),
-        content: Text('${item.name}\n\nFolder: ${item.folder.isEmpty ? '-' : item.folder}\n'
+        content: SelectableText('${item.name}\n\nFolder: ${item.folder.isEmpty ? '-' : item.folder}\n'
             'Size: ${mb(item.size)}\nDate: ${t.day}/${t.month}/${t.year}'),
+        actions: [
+          if (item.box.isEmpty && item.folder.isNotEmpty)
+            TextButton(
+              onPressed: () {
+                final path = item.folder;
+                Navigator.pop(ctx);
+                Navigator.of(context).pop(); // leave the viewer
+                widget.home._goTo(path);
+              },
+              child: const Text('Open folder'),
+            ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
       ),
     );
   }
