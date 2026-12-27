@@ -30,6 +30,30 @@ void main() {
   cleanShared().ignore();
 }
 
+/// AuraCloud's look: a deep indigo night with a violet and teal glow.
+ThemeData auraTheme(Brightness brightness) {
+  final dark = brightness == Brightness.dark;
+  final page = dark ? const Color(0xFF121022) : const Color(0xFFF7F6FD);
+  final panel = dark ? const Color(0xFF1C1935) : Colors.white;
+  final scheme = ColorScheme.fromSeed(seedColor: const Color(0xFF7C6CF0), brightness: brightness)
+      .copyWith(surface: page, tertiary: const Color(0xFF2FC5A8));
+  return ThemeData(
+    useMaterial3: true,
+    colorScheme: scheme,
+    scaffoldBackgroundColor: page,
+    appBarTheme: AppBarTheme(
+      backgroundColor: page,
+      scrolledUnderElevation: 0,
+      titleTextStyle: TextStyle(fontSize: 24, fontWeight: FontWeight.w700, letterSpacing: -0.4, color: scheme.onSurface),
+    ),
+    navigationBarTheme: NavigationBarThemeData(backgroundColor: panel, height: 68),
+    bottomSheetTheme: BottomSheetThemeData(backgroundColor: panel, showDragHandle: true),
+    popupMenuTheme: PopupMenuThemeData(color: panel, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+    floatingActionButtonTheme: FloatingActionButtonThemeData(backgroundColor: scheme.primary, foregroundColor: scheme.onPrimary),
+    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+  );
+}
+
 /// System, light or dark, as chosen in Settings.
 final themeMode = ValueNotifier(ThemeMode.system);
 
@@ -101,8 +125,8 @@ class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
       title: 'AuraCloud',
       navigatorKey: navKey,
       scaffoldMessengerKey: messengerKey,
-      theme: ThemeData(useMaterial3: true, colorSchemeSeed: seed),
-      darkTheme: ThemeData(useMaterial3: true, colorSchemeSeed: seed, brightness: Brightness.dark),
+      theme: auraTheme(Brightness.light),
+      darkTheme: auraTheme(Brightness.dark),
       home: const BootScreen(),
     ),
     );
