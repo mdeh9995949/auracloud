@@ -15,6 +15,7 @@ import '../services/drive_upload.dart';
 import '../services/security_service.dart';
 import '../services/telegram_cloud.dart';
 import 'common.dart';
+import 'mascot.dart';
 import 'offline.dart';
 import 'video_screen.dart';
 
@@ -975,6 +976,22 @@ class _DriveHomeState extends State<DriveHome> {
     );
   }
 
+  /// The header mascot follows what the app is doing. Tap to play, hold to customize.
+  Widget _mascot() => ValueListenableBuilder(
+        valueListenable: BackupService.status,
+        builder: (_, b, __) => AuraCloudMascotIcon(
+          size: 40,
+          mood: b.running && b.paused
+              ? MascotMood.sleepy
+              : uploading != null || b.running
+                  ? MascotMood.happy
+                  : loading
+                      ? MascotMood.syncing
+                      : MascotMood.idle,
+          onLongPress: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MascotScreen())),
+        ),
+      );
+
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
   Future<void> _setGrid() async {
@@ -1777,7 +1794,9 @@ class _DriveHomeState extends State<DriveHome> {
                   decoration: const InputDecoration(hintText: 'Search files or folders', border: InputBorder.none),
                   onChanged: (v) => setState(() => query = v),
                 )
-              : Text(viewName ?? (favoritesOnly ? 'Favorites' : atRoot ? 'AuraCloud' : folder.split('/').last)),
+              : viewName != null || favoritesOnly || !atRoot
+                  ? Text(viewName ?? (favoritesOnly ? 'Favorites' : folder.split('/').last))
+                  : Row(children: [_mascot(), const SizedBox(width: 8), const Flexible(child: Text('AuraCloud'))]),
           actions: [
             IconButton(
               icon: Icon(query == null ? Icons.search : Icons.close),
