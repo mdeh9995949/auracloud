@@ -36,7 +36,7 @@ ThemeData auraTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
   final page = dark ? const Color(0xFF121022) : const Color(0xFFF7F6FD);
   final panel = dark ? const Color(0xFF1C1935) : Colors.white;
-  final scheme = ColorScheme.fromSeed(seedColor: const Color(0xFF7C6CF0), brightness: brightness)
+  final scheme = ColorScheme.fromSeed(seedColor: Color(accentColor.value), brightness: brightness)
       .copyWith(surface: page, tertiary: const Color(0xFF2FC5A8));
   return ThemeData(
     useMaterial3: true,
@@ -57,6 +57,7 @@ ThemeData auraTheme(Brightness brightness) {
 
 /// System, light or dark, as chosen in Settings.
 final themeMode = ValueNotifier(ThemeMode.system);
+final accentColor = ValueNotifier(0xFF7C6CF0);
 
 class AuraApp extends StatefulWidget {
   const AuraApp({super.key});
@@ -73,7 +74,11 @@ class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    SharedPreferences.getInstance().then((p) => themeMode.value = ThemeMode.values[p.getInt('theme') ?? 0]);
+    SharedPreferences.getInstance().then((p) {
+      themeMode.value = ThemeMode.values[p.getInt('theme') ?? 0];
+      accentColor.value = p.getInt('accent') ?? accentColor.value;
+      bangla.value = p.getBool('lang_bn') ?? false;
+    });
   }
 
   @override
@@ -119,10 +124,10 @@ class _AuraAppState extends State<AuraApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     const seed = Color(0xFF6C5CE7);
-    return ValueListenableBuilder(
-      valueListenable: themeMode,
-      builder: (_, mode, __) => MaterialApp(
-      themeMode: mode,
+    return ListenableBuilder(
+      listenable: Listenable.merge([themeMode, accentColor]),
+      builder: (_, __) => MaterialApp(
+      themeMode: themeMode.value,
       title: 'AuraCloud',
       navigatorKey: navKey,
       scaffoldMessengerKey: messengerKey,
@@ -1173,7 +1178,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (!s.running) {
       return ListTile(
         leading: const Icon(Icons.backup),
-        title: const Text('Back up now'),
+        title: Text(tr('Back up now')),
         subtitle: s.done == 0 && s.total == 0 && s.error == null ? null : Text(s.error == null ? summary : '$summary\n${s.error}'),
         onTap: enabled.isEmpty ? null : _backupNow,
       );
@@ -1205,7 +1210,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(pin ? 'Change PIN' : 'Set PIN'),
+        title: Text(pin ? tr('Change PIN') : tr('Set PIN')),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           TextField(controller: a, obscureText: true, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'New PIN (4–12 digits)')),
           TextField(controller: b, obscureText: true, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Repeat PIN')),
@@ -1235,15 +1240,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Settings')),
+  Widget build(BuildContext context) => ValueListenableBuilder(valueListenable: bangla, builder: (context, _, __) => _page(context));
+
+  Widget _page(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text(tr('Settings'))),
         body: ListView(children: [
-          const ListTile(title: Text('Auto-backup albums'), subtitle: Text('Runs in the background on Wi-Fi. Each album goes into a folder of its own name.')),
+          ListTile(title: Text(tr('Auto-backup albums')), subtitle: Text(tr('Runs in the background on Wi-Fi. Each album goes into a folder of its own name.'))),
           if (denied)
             ListTile(
               leading: const Icon(Icons.warning_amber),
-              title: const Text('Photo access is off'),
-              trailing: TextButton(onPressed: PhotoManager.openSetting, child: const Text('Open settings')),
+              title: Text(tr('Photo access is off')),
+              trailing: TextButton(onPressed: PhotoManager.openSetting, child: Text(tr('Open settings'))),
             ),
           for (final a in albums)
             SwitchListTile(
@@ -1255,30 +1262,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           ValueListenableBuilder(valueListenable: BackupService.status, builder: (_, s, __) => _backupPanel(s)),
-          ListTile(leading: const Icon(Icons.restart_alt), title: const Text('Back up everything again'), subtitle: const Text('Use this if files were deleted from the cloud'), onTap: _resetBackupHistory),
+          ListTile(leading: const Icon(Icons.restart_alt), title: Text(tr('Back up everything again')), subtitle: Text(tr('Use this if files were deleted from the cloud')), onTap: _resetBackupHistory),
           ListTile(
             leading: const AuraCloudMascotIcon(size: 36),
-            title: const Text('Mascot'),
-            subtitle: const Text('Colors, face and motion'),
+            title: Text(tr('Mascot')),
+            subtitle: Text(tr('Colors, face and motion')),
             onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MascotScreen())),
           ),
           const BackupOptions(),
           const Divider(),
-          ListTile(leading: const Icon(Icons.pin), title: Text(pin ? 'Change PIN' : 'Set PIN'), subtitle: const Text('Fingerprint unlock is offered once a PIN exists'), onTap: _setPin),
+          ListTile(leading: const Icon(Icons.pin), title: Text(pin ? tr('Change PIN') : tr('Set PIN')), subtitle: Text(tr('Fingerprint unlock is offered once a PIN exists')), onTap: _setPin),
           if (pin)
             ListTile(
               leading: const Icon(Icons.lock_open),
-              title: const Text('Remove PIN'),
+              title: Text(tr('Remove PIN')),
               onTap: () async {
                 await removePin();
                 _load();
               },
             ),
           const Divider(),
-          ListTile(leading: const Icon(Icons.folder_shared_outlined), title: const Text('Old group files'), subtitle: const Text('Files saved before the channel'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HomeScreen()))),
-          ListTile(leading: const Icon(Icons.swap_vert), title: const Text('Transfer history'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
-          ListTile(leading: const Icon(Icons.offline_pin), title: const Text('Offline files'), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
-          ListTile(leading: const Icon(Icons.cleaning_services), title: const Text('Clear cache'), subtitle: const Text('Temporary files and Telegram download cache'), onTap: _clearCache),
+          ListTile(leading: const Icon(Icons.folder_shared_outlined), title: Text(tr('Old group files')), subtitle: Text(tr('Files saved before the channel')), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HomeScreen()))),
+          ListTile(leading: const Icon(Icons.swap_vert), title: Text(tr('Transfer history')), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryScreen()))),
+          ListTile(leading: const Icon(Icons.offline_pin), title: Text(tr('Offline files')), onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflineScreen()))),
+          ListTile(leading: const Icon(Icons.cleaning_services), title: Text(tr('Clear cache')), subtitle: Text(tr('Temporary files and Telegram download cache')), onTap: _clearCache),
         ]),
       );
 }
@@ -1512,22 +1519,54 @@ class _BackupOptionsState extends State<BackupOptions> {
     final p = prefs;
     if (p == null) return const SizedBox.shrink();
     return Column(children: [
+      ListTile(
+        leading: const Icon(Icons.translate),
+        title: const Text('ভাষা / Language'),
+        subtitle: Text(bangla.value ? 'বাংলা' : 'English'),
+        onTap: () async {
+          bangla.value = !bangla.value;
+          await p.setBool('lang_bn', bangla.value);
+          setState(() {});
+        },
+      ),
+      ListTile(
+        leading: const Icon(Icons.palette),
+        title: Text(bangla.value ? 'অ্যাপের রং' : 'App color'),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Wrap(spacing: 10, runSpacing: 10, children: [
+            for (final color in const [0xFF7C6CF0, 0xFF2F7DF0, 0xFF12A594, 0xFF46A758, 0xFFF76B15, 0xFFE5484D, 0xFFD6409F])
+              InkWell(
+                onTap: () async {
+                  accentColor.value = color;
+                  await p.setInt('accent', color);
+                  setState(() {});
+                },
+                child: CircleAvatar(
+                  radius: 16,
+                  backgroundColor: Color(color),
+                  child: accentColor.value == color ? const Icon(Icons.check, size: 18, color: Colors.white) : null,
+                ),
+              ),
+          ]),
+        ),
+      ),
       SwitchListTile(
-        title: const Text('Auto-backup on mobile data'),
-        subtitle: const Text('Off: Wi-Fi only'),
+        title: Text(tr('Auto-backup on mobile data')),
+        subtitle: Text(tr('Off: Wi-Fi only')),
         value: p.getBool('backup_mobile') ?? false,
         onChanged: (v) => _set('backup_mobile', v),
       ),
       SwitchListTile(
-        title: const Text('Auto-backup only while charging'),
+        title: Text(tr('Auto-backup only while charging')),
         value: p.getBool('backup_charging') ?? false,
         onChanged: (v) => _set('backup_charging', v),
       ),
-      ListTile(leading: const Icon(Icons.history), title: const Text('Last backup'), subtitle: Text(_last())),
+      ListTile(leading: const Icon(Icons.history), title: Text(tr('Last backup')), subtitle: Text(_last())),
       ListTile(
         leading: const Icon(Icons.brightness_6),
-        title: const Text('Theme'),
-        subtitle: Text(const ['Same as phone', 'Light', 'Dark'][themeMode.value.index]),
+        title: Text(tr('Theme')),
+        subtitle: Text([tr('Same as phone'), tr('Light'), tr('Dark')][themeMode.value.index]),
         onTap: () async {
           final next = ThemeMode.values[(themeMode.value.index + 1) % 3];
           await p.setInt('theme', next.index);
