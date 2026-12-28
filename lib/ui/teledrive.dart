@@ -215,7 +215,16 @@ const _bn = {
   'Select first 50': 'প্রথম ৫০টি সিলেক্ট', 'Select range': 'মাঝের সব সিলেক্ট',
   'Selection details': 'সিলেক্ট করার হিসাব', 'Download to phone': 'ফোনে ডাউনলোড',
   'Save for offline': 'অফলাইনে রাখুন', 'Rename': 'নাম বদলান', 'Move to folder': 'ফোল্ডারে সরান',
-  'Hide': 'লুকান',
+  'Hide': 'লুকান', 'Save a copy to…': 'ফোনের ফোল্ডারে কপি করুন…',
+  'Cancel': 'বাতিল', 'Start': 'শুরু', 'Save': 'সেভ', 'Close': 'বন্ধ', 'Download': 'ডাউনলোড',
+  'Move to Trash': 'ট্র্যাশে সরান', 'Delete forever': 'চিরতরে মুছুন', 'Rename folder': 'ফোল্ডারের নাম বদলান',
+  'Rename file': 'ফাইলের নাম বদলান', 'New folder name': 'নতুন ফোল্ডারের নাম', '➕ New folder…': '➕ নতুন ফোল্ডার…',
+  'Move to': 'কোথায় সরাবেন', 'Move folder into': 'ফোল্ডারটি কোথায় সরাবেন',
+  'You can restore them from the Trash. Nothing is deleted from the channel.': 'ট্র্যাশ থেকে ফেরত আনা যাবে। চ্যানেল থেকে কিছু মুছবে না।',
+  'Newest first': 'নতুন আগে', 'Oldest first': 'পুরোনো আগে', 'Name': 'নাম অনুযায়ী', 'Largest first': 'বড় আগে',
+  'Pin to the top': 'উপরে পিন করুন', 'Unpin folder': 'পিন সরান', 'Folder details': 'ফোল্ডারের হিসাব',
+  'Open and select its files (up to 50)': 'খুলে ফাইল সিলেক্ট করুন (৫০টি পর্যন্ত)', 'Move folder into…': 'ফোল্ডার সরান…',
+  'On this day': 'আজকের এই দিনে', 'Pinned folders': 'পিন করা ফোল্ডার', 'Press back again to exit': 'বের হতে আবার ব্যাক চাপুন',
   'Today': 'আজ', 'Yesterday': 'গতকাল', 'Good morning': 'সুপ্রভাত', 'Good afternoon': 'শুভ অপরাহ্ন',
   'Good evening': 'শুভ সন্ধ্যা', 'Good night': 'শুভ রাত্রি', 'No backup yet': 'এখনো ব্যাকআপ হয়নি',
   'Last backup': 'শেষ ব্যাকআপ', 'Back up': 'ব্যাকআপ',
@@ -242,7 +251,40 @@ class DriveHome extends StatefulWidget {
   State<DriveHome> createState() => _DriveHomeState();
 }
 
-class _DriveHomeState extends State<DriveHome> {
+class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
+  DateTime synced = DateTime.now();
+
+  /// Coming back to the app picks up files added meanwhile (e.g. by the background backup).
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        !loading &&
+        uploading == null &&
+        DateTime.now().difference(synced).inMinutes >= 2) {
+      synced = DateTime.now();
+      _sync();
+    }
+  }
+
+  /// A copy of any file (PDF, APK, ZIP...) wherever the user chooses on the phone.
+  Future<void> _saveCopy() async {
+    if (selected.length != 1) return;
+    final item = _chosen.first;
+    if (item.size > 300 * 1024 * 1024) {
+      toast('Files over 300 MB cannot be copied out this way yet');
+      return;
+    }
+    try {
+      final file = await _fetchShowingProgress(item);
+      if (file == null) return;
+      final saved = await FilePicker.platform.saveFile(fileName: item.name, bytes: await file.readAsBytes());
+      if (saved != null) toast('Saved ${item.name}');
+    } catch (e) {
+      toast('Could not save: $e');
+    }
+    if (mounted) setState(selected.clear);
+  }
+
   String folder = '';
   int tab = 0;
   bool favoritesOnly = false, loading = false;
@@ -271,6 +313,7 @@ class _DriveHomeState extends State<DriveHome> {
     backingUp = BackupService.status.value.running;
     BackupService.status.addListener(_backupChanged);
     bangla.addListener(_relabel);
+    WidgetsBinding.instance.addObserver(this);
     _shareChannel.setMethodCallHandler((call) async {
       if (call.method == 'shared') await _takeShared();
     });
@@ -282,6 +325,7 @@ class _DriveHomeState extends State<DriveHome> {
   void dispose() {
     BackupService.status.removeListener(_backupChanged);
     bangla.removeListener(_relabel);
+    WidgetsBinding.instance.removeObserver(this);
     _shareChannel.setMethodCallHandler(null);
     super.dispose();
   }
@@ -570,7 +614,7 @@ class _DriveHomeState extends State<DriveHome> {
                     LinearProgressIndicator(value: b.total == 0 ? null : b.done / b.total),
                     Row(mainAxisAlignment: MainAxisAlignment.end, children: [
                       TextButton(onPressed: BackupService.togglePause, child: Text(b.paused ? 'Resume' : 'Pause')),
-                      const TextButton(onPressed: BackupService.cancel, child: Text('Cancel')),
+                      TextButton(onPressed: BackupService.cancel, child: Text(tr('Cancel'))),
                     ]),
                   ]),
                 ),
@@ -628,7 +672,7 @@ class _DriveHomeState extends State<DriveHome> {
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
             child: ListView(shrinkWrap: true, children: [
-              for (final e in options.entries) ListTile(title: Text(e.value), onTap: () => Navigator.pop(ctx, e.key)),
+              for (final e in options.entries) ListTile(title: Text(tr(e.value)), onTap: () => Navigator.pop(ctx, e.key)),
             ]),
           ),
         ),
@@ -722,7 +766,7 @@ class _DriveHomeState extends State<DriveHome> {
                 open = false;
                 nav.pop();
               },
-              child: const Text('Cancel'),
+              child: Text(tr('Cancel')),
             ),
           ],
         ),
@@ -766,8 +810,8 @@ class _DriveHomeState extends State<DriveHome> {
         title: Text(problem != null ? 'Could not check' : total == 0 ? 'Everything is backed up' : '$total not backed up yet'),
         content: SingleChildScrollView(child: Text(problem ?? lines.join('\n'))),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
-          if (total > 0 && problem == null) FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Back up now')),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Close'))),
+          if (total > 0 && problem == null) FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('Back up now'))),
         ],
       ),
     );
@@ -797,8 +841,8 @@ class _DriveHomeState extends State<DriveHome> {
         title: Text('Download ${mb(item.size)}?'),
         content: Text(item.name),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Download')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('Download'))),
         ],
       ),
     );
@@ -883,8 +927,8 @@ class _DriveHomeState extends State<DriveHome> {
         content: Text('From: $from\nTo: $to\n\nKeep the app open until it finishes.'
             '${all.length > batch.length ? '\n\n${all.length} files in total. Run this again for the rest.' : ''}'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Start')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('Start'))),
         ],
       ),
     );
@@ -931,7 +975,7 @@ class _DriveHomeState extends State<DriveHome> {
   Future<void> _renameFolder(String path) async {
     final slash = path.lastIndexOf('/');
     final old = path.substring(slash + 1);
-    final name = await _ask('Rename folder', old);
+    final name = await _ask(tr('Rename folder'), old);
     if (name == null || name.isEmpty || name == old || !mounted) return;
     if (name.contains('/')) {
       toast('A name cannot contain "/"');
@@ -941,7 +985,7 @@ class _DriveHomeState extends State<DriveHome> {
   }
 
   Future<void> _moveFolder(String path) async {
-    final into = await _pickFolder('Move folder into');
+    final into = await _pickFolder(tr('Move folder into'));
     if (into == null || !mounted) return;
     await _repath(path, '$into/${path.split('/').last}');
   }
@@ -1143,7 +1187,7 @@ class _DriveHomeState extends State<DriveHome> {
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           for (final e in const {'new': 'Newest first', 'old': 'Oldest first', 'name': 'Name', 'size': 'Largest first'}.entries)
             ListTile(
-              title: Text(e.value),
+              title: Text(tr(e.value)),
               trailing: sortBy == e.key ? const Icon(Icons.check) : null,
               onTap: () {
                 Navigator.pop(ctx);
@@ -1168,7 +1212,7 @@ class _DriveHomeState extends State<DriveHome> {
           title: const Text('Free up space'),
           content: Text('Downloaded copies use about ${mb(used)}. Remove them? Your cloud files and Offline files stay.'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Cancel'))),
             FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove')),
           ],
         ),
@@ -1205,7 +1249,7 @@ class _DriveHomeState extends State<DriveHome> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-          child: Text('On this day · ${old.length}', style: Theme.of(context).textTheme.titleMedium),
+          child: Text('${tr('On this day')} · ${old.length}', style: Theme.of(context).textTheme.titleMedium),
         ),
         SizedBox(
           height: 140,
@@ -1297,7 +1341,7 @@ class _DriveHomeState extends State<DriveHome> {
           title: const Text('Enter PIN'),
           content: TextField(controller: pin, autofocus: true, obscureText: true, keyboardType: TextInputType.number),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Cancel'))),
             FilledButton(onPressed: () => Navigator.pop(ctx, pin.text), child: const Text('Open')),
           ],
         ),
@@ -1347,8 +1391,8 @@ class _DriveHomeState extends State<DriveHome> {
             title: Text(title),
             content: TextField(controller: text, autofocus: true),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-              FilledButton(onPressed: () => Navigator.pop(ctx, text.text.trim()), child: const Text('Save')),
+              TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Cancel'))),
+              FilledButton(onPressed: () => Navigator.pop(ctx, text.text.trim()), child: Text(tr('Save'))),
             ],
           );
         },
@@ -1356,7 +1400,7 @@ class _DriveHomeState extends State<DriveHome> {
 
   Future<void> _rename() async {
     final item = _chosen.first;
-    final name = await _ask('Rename file', item.name);
+    final name = await _ask(tr('Rename file'), item.name);
     if (name == null || name.isEmpty || name == item.name) return;
     if (name.contains('/')) {
       toast('A name cannot contain "/"');
@@ -1367,7 +1411,7 @@ class _DriveHomeState extends State<DriveHome> {
 
   /// Moves the selection to an existing folder, or to a new one typed by the user.
   Future<void> _move() async {
-    final path = await _pickFolder('Move to');
+    final path = await _pickFolder(tr('Move to'));
     if (path == null || !mounted) return;
     String? folderId;
     for (final id in _drive.folders.keys) {
@@ -1414,11 +1458,11 @@ class _DriveHomeState extends State<DriveHome> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Move ${selected.length} to Trash?'),
-        content: const Text('You can restore them from the Trash. Nothing is deleted from the channel.'),
+        title: Text(bangla.value ? '${selected.length}টি ট্র্যাশে সরাবেন?' : 'Move ${selected.length} to Trash?'),
+        content: Text(tr('You can restore them from the Trash. Nothing is deleted from the channel.')),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Move to Trash')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Cancel'))),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(tr('Move to Trash'))),
         ],
       ),
     );
@@ -1478,10 +1522,10 @@ class _DriveHomeState extends State<DriveHome> {
         title: Text('Delete ${list.length} file${list.length == 1 ? '' : 's'} forever?'),
         content: Text('$names$more\n\nThey will be removed from your Telegram channel. This cannot be undone.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Cancel'))),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete forever', style: TextStyle(color: Colors.redAccent)),
+            child: Text(tr('Delete forever'), style: TextStyle(color: Colors.redAccent)),
           ),
         ],
       ),
@@ -1548,7 +1592,9 @@ class _DriveHomeState extends State<DriveHome> {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'between'
+          onSelected: (v) => v == 'copy'
+              ? _saveCopy()
+              : v == 'between'
               ? _selectBetween()
               : v == 'details'
               ? _showStorage(_chosen)
@@ -1568,6 +1614,7 @@ class _DriveHomeState extends State<DriveHome> {
             PopupMenuItem(value: 'between', child: Text(tr('Select range'))),
             PopupMenuItem(value: 'details', child: Text(tr('Selection details'))),
             PopupMenuItem(value: 'phone', child: Text(tr('Download to phone'))),
+            if (selected.length == 1) PopupMenuItem(value: 'copy', child: Text(tr('Save a copy to…'))),
             PopupMenuItem(value: 'offline', child: Text(tr('Save for offline'))),
             if (view.isEmpty && selected.length == 1) PopupMenuItem(value: 'rename', child: Text(tr('Rename'))),
             if (view.isEmpty) PopupMenuItem(value: 'move', child: Text(tr('Move to folder'))),
@@ -1633,12 +1680,12 @@ class _DriveHomeState extends State<DriveHome> {
     var target = await showDialog<String>(
       context: context,
       builder: (ctx) => SimpleDialog(title: Text(title), children: [
-        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, '+'), child: const Text('➕ New folder…')),
+        SimpleDialogOption(onPressed: () => Navigator.pop(ctx, '+'), child: Text(tr('➕ New folder…'))),
         for (final f in folders) SimpleDialogOption(onPressed: () => Navigator.pop(ctx, f), child: Text(f)),
       ]),
     );
     if (target == '+') {
-      final name = await _ask('New folder name', '');
+      final name = await _ask(tr('New folder name'), '');
       target = name == null ? null : _trim(name);
     }
     if (target == null || target.isEmpty) return null;
@@ -1719,7 +1766,7 @@ class _DriveHomeState extends State<DriveHome> {
                   } catch (_) {}
                 }
               },
-              child: const Text('Cancel'),
+              child: Text(tr('Cancel')),
             ),
           ],
         ),
@@ -1909,7 +1956,7 @@ class _DriveHomeState extends State<DriveHome> {
     final home = tab == 2 && view.isEmpty && !filtered && !favoritesOnly && query == null;
     final viewName = const {'ar': 'Archive', 'hd': 'Hidden', 'tr': 'Trash'}[view];
     return PopScope(
-      canPop: atRoot && view.isEmpty && selected.isEmpty && query == null && !filtered,
+      canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (selected.isNotEmpty) {
@@ -1920,8 +1967,18 @@ class _DriveHomeState extends State<DriveHome> {
           setState(() => query = null);
         } else if (view.isNotEmpty) {
           _show('');
-        } else {
+        } else if (!atRoot) {
           setState(() => folder = folder.contains('/') ? folder.substring(0, folder.lastIndexOf('/')) : '');
+        } else if (tab != 2 || favoritesOnly) {
+          setState(() {
+            tab = 2;
+            favoritesOnly = false;
+          });
+        } else if (lastBack != null && DateTime.now().difference(lastBack!) < const Duration(seconds: 2)) {
+          SystemNavigator.pop();
+        } else {
+          lastBack = DateTime.now();
+          toast(tr('Press back again to exit'));
         }
       },
       child: Scaffold(
@@ -2049,7 +2106,7 @@ class _DriveHomeState extends State<DriveHome> {
                       cancelUpload = true;
                       toast('Stopping after this file');
                     },
-                    child: const Text('Cancel'),
+                    child: Text(tr('Cancel')),
                   ),
               ]),
             ),
@@ -2171,6 +2228,24 @@ class _DriveHomeState extends State<DriveHome> {
         onTap: onTap,
       );
 
+  DateTime? lastBack;
+
+  /// A row of pictures that scrolls sideways.
+  Widget _strip(List<_Item> list) => SliverToBoxAdapter(
+        child: SizedBox(
+          height: 130,
+          child: ListView.builder(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            scrollDirection: Axis.horizontal,
+            itemCount: list.length,
+            itemBuilder: (_, i) => Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ClipRRect(borderRadius: BorderRadius.circular(18), child: SizedBox(width: 104, child: _gridTile(list[i], list))),
+            ),
+          ),
+        ),
+      );
+
   /// Home: the newest media, what takes the space, and the special places.
   List<Widget> _homeSlivers(List<_Item> all) {
     final text = Theme.of(context).textTheme;
@@ -2190,6 +2265,9 @@ class _DriveHomeState extends State<DriveHome> {
           child: Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 4), child: Text(tr(title), style: text.titleMedium)),
         );
 
+    final favorites = all.where((i) => i.isMedia && i.favorite).take(15).toList();
+    List<_Item> inFolder(String path) => all.where((i) => i.folder == path || i.folder.startsWith('$path/')).toList();
+    final pinned = pins.where((path) => inFolder(path).isNotEmpty).toList()..sort();
     return [
       if (error != null) SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.all(16), child: Text(error!))),
       _welcome(),
@@ -2212,6 +2290,16 @@ class _DriveHomeState extends State<DriveHome> {
             ),
           ),
         ),
+      ],
+      if (favorites.isNotEmpty) ...[heading('Favorites'), _strip(favorites)],
+      _onThisDay(all),
+      if (pinned.isNotEmpty) ...[
+        heading('Pinned folders'),
+        _panel([
+          for (final path in pinned)
+            _row(Icons.push_pin_rounded, colors[path] != null ? Color(colors[path]!) : _folderColors[0], path.split('/').last,
+                '${inFolder(path).length} ${tr('files')}', () => _goTo(path)),
+        ]),
       ],
       heading('Storage'),
       _panel([
@@ -2377,7 +2465,7 @@ class _ViewerState extends State<_Viewer> {
               },
               child: const Text('Open folder'),
             ),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Close'))),
         ],
       ),
     );
