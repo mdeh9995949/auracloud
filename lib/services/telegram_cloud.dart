@@ -222,8 +222,11 @@ class TelegramCloud {
       final owner = v.first;
       final ts = v.length > 1 ? int.tryParse(v[1]) ?? 0 : 0;
       final now = DateTime.now().millisecondsSinceEpoch;
-      if (owner.isEmpty || owner == _owner || now - ts > 60000) {
-        await p.setString(_kLock, '$_owner|$now');
+      // There is only ever one app screen, so a lock left by an earlier screen is dead:
+      // take it at once. A lock held by the background backup is still respected.
+      final deadScreen = !_background && v.length > 2 && v[2] == 'ui';
+      if (owner.isEmpty || owner == _owner || deadScreen || now - ts > 60000) {
+        await p.setString(_kLock, '$_owner|$now|${_background ? 'bg' : 'ui'}');
         return true;
       }
       if (DateTime.now().isAfter(end)) return false;
@@ -233,7 +236,7 @@ class TelegramCloud {
 
   Future<void> _touchLock() async {
     final p = await SharedPreferences.getInstance();
-    await p.setString(_kLock, '$_owner|${DateTime.now().millisecondsSinceEpoch}');
+    await p.setString(_kLock, '$_owner|${DateTime.now().millisecondsSinceEpoch}|${_background ? 'bg' : 'ui'}');
   }
 
   Future<void> _release() async {
