@@ -1,5 +1,6 @@
 // Album-filtered auto-backup + the WorkManager entry point.
 import 'package:flutter/widgets.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -40,7 +41,9 @@ void callbackDispatcher() {
       debugPrint('AuraCloud memories failed: $e');
     }
     try {
+      final started = DateTime.now().millisecondsSinceEpoch;
       await runBackgroundBackup();
+      await _notifyBackup(started);
     } catch (e) {
       debugPrint('AuraCloud backup failed: $e');
     }
@@ -178,15 +181,27 @@ class BackupService {
                   .split('/')
                   .where((s) => s.isNotEmpty)
                   .join('/');
-              await uploadToDrive(cloud, index, f,
-                  name: name,
-                  thumbnail: await a.thumbnailDataWithSize(const ThumbnailSize(320, 320), quality: 70),
-                  folderPath: path.isEmpty ? kBackupsFolder : path,
-                  created: a.createDateTime,
-                  modified: a.modifiedDateTime,
-                  width: a.width,
-                  height: a.height,
-                  durationMs: a.duration * 1000);
+              final thumbnail = await a.thumbnailDataWithSize(const ThumbnailSize(320, 320), quality: 70);
+              // a short network drop should not fail the file: try up to three times
+              for (var attempt = 1;; attempt++) {
+                try {
+                  await uploadToDrive(cloud, index, f,
+                      name: name,
+                      thumbnail: thumbnail,
+                      folderPath: path.isEmpty ? kBackupsFolder : path,
+                      created: a.createDateTime,
+                      modified: a.modifiedDateTime,
+                      width: a.width,
+                      height: a.height,
+                      durationMs: a.duration * 1000);
+                  break;
+                } on StateError {
+                  rethrow; // e.g. too large: trying again cannot help
+                } catch (_) {
+                  if (attempt >= 3 || _cancel) rethrow;
+                  await Future<void>.delayed(Duration(seconds: 5 * attempt));
+                }
+              }
               done.add(a.id);
               uploaded++;
             }
@@ -211,7 +226,30 @@ class BackupService {
       // remembered for the Settings page
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('backup_last', '${DateTime.now().millisecondsSinceEpoch}|$uploaded|$failed');
+      await prefs.setString('backup_last_error', error ?? '');
       report(running: false);
     }
   }
+}
+
+/// Tells what the background backup did, if it did anything since [since].
+Future<void> _notifyBackup(int since) async {
+  final p = await SharedPreferences.getInstance();
+  await p.reload();
+  final parts = p.getString('backup_last')?.split('|');
+  if (parts == null || parts.length != 3 || int.parse(parts[0]) < since) return;
+  final uploaded = int.parse(parts[1]), failed = int.parse(parts[2]);
+  if (uploaded == 0 && failed == 0) return;
+  final bn = p.getBool('lang_bn') ?? false;
+  final notifications = FlutterLocalNotificationsPlugin();
+  await notifications.initialize(
+      const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')));
+  await notifications.show(
+    2,
+    'AuraCloud',
+    bn
+        ? '$uploaded টি ফাইল ব্যাকআপ হয়েছে${failed == 0 ? '' : ', $failed টি ব্যর্থ'}'
+        : 'Backed up $uploaded file${uploaded == 1 ? '' : 's'}${failed == 0 ? '' : ', $failed failed'}',
+    const NotificationDetails(android: AndroidNotificationDetails('backup', 'Backup')),
+  );
 }
