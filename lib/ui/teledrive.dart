@@ -192,6 +192,34 @@ Future<String?> _thumbnail(_Item item) => _thumbs[item.messages[0]!] ??= () asyn
       return thumb == null ? null : await _download(thumb);
     }();
 
+bool _bangla = false;
+
+const _bn = {
+  'Home': 'হোম', 'Files': 'ফাইল', 'Gallery': 'গ্যালারি', 'Settings': 'সেটিংস', 'Recent': 'সাম্প্রতিক',
+  'Storage': 'স্টোরেজ', 'files': 'টি ফাইল', 'Updating…': 'আপডেট হচ্ছে…',
+  'Photos': 'ছবি', 'Videos': 'ভিডিও', 'Audio': 'অডিও', 'Documents': 'ডকুমেন্ট', 'Apps': 'অ্যাপ',
+  'Archives': 'আর্কাইভ ফাইল', 'Other files': 'অন্যান্য ফাইল',
+  'Favorites': 'পছন্দের ফাইল', 'Files you starred': 'আপনার তারা দেওয়া ফাইল',
+  'Offline files': 'অফলাইন ফাইল', 'Open without internet': 'ইন্টারনেট ছাড়াই খুলুন',
+  'Archive': 'আর্কাইভ', 'Kept out of the main lists': 'মূল তালিকা থেকে সরিয়ে রাখা',
+  'Hidden': 'লুকানো', 'Only visible here': 'শুধু এখানেই দেখা যায়',
+  'Transfer history': 'আপলোড-ডাউনলোডের তালিকা', 'Uploads and downloads': 'আপলোড ও ডাউনলোড',
+  'Trash': 'ট্র্যাশ', 'Restore or delete forever': 'ফেরত আনুন বা চিরতরে মুছুন',
+  'Back up now': 'এখনই ব্যাকআপ', 'What is not backed up?': 'কী ব্যাকআপ হয়নি?',
+  'Recently added': 'সম্প্রতি যোগ হওয়া', 'Large files': 'বড় ফাইল', 'Biggest folders': 'বড় ফোল্ডার',
+  'By year': 'বছর অনুযায়ী', 'Shuffle slideshow': 'এলোমেলো স্লাইডশো',
+  'Ask before big downloads': 'বড় ডাউনলোডের আগে জিজ্ঞেস করো', 'Filter by type': 'ধরন অনুযায়ী',
+  'Go to month': 'মাসে যান', 'Find duplicates': 'ডুপ্লিকেট খুঁজুন', 'Sort by…': 'সাজান…',
+  'Free up space': 'জায়গা খালি করুন', 'Read everything again': 'সব আবার পড়ুন',
+  'Select first 50': 'প্রথম ৫০টি সিলেক্ট', 'Select range': 'মাঝের সব সিলেক্ট',
+  'Selection details': 'সিলেক্ট করার হিসাব', 'Download to phone': 'ফোনে ডাউনলোড',
+  'Save for offline': 'অফলাইনে রাখুন', 'Rename': 'নাম বদলান', 'Move to folder': 'ফোল্ডারে সরান',
+  'Hide': 'লুকান',
+};
+
+/// The text in the chosen language.
+String t(String english) => _bangla ? _bn[english] ?? english : english;
+
 class DriveHome extends StatefulWidget {
   const DriveHome({super.key});
   @override
@@ -217,6 +245,11 @@ class _DriveHomeState extends State<DriveHome> {
         sortBy = p.getString('drive_sort') ?? 'new';
         byMonth = p.getBool('drive_by_month') ?? false;
         askLarge = p.getBool('drive_ask_large') ?? true;
+        _bangla = p.getBool('lang_bn') ?? false;
+        colors = {
+          for (final line in p.getStringList('folder_colors') ?? const <String>[])
+            line.split('\t').first: int.parse(line.split('\t').last),
+        };
       });
     });
     backingUp = BackupService.status.value.running;
@@ -442,6 +475,7 @@ class _DriveHomeState extends State<DriveHome> {
       'pin': pins.contains(path) ? 'Unpin folder' : 'Pin to the top',
       'details': 'Folder details',
       'select': 'Open and select its files (up to 50)',
+      'color': _bangla ? 'ফোল্ডারের রং বদলান' : 'Change folder color',
       if (view.isEmpty) 'rename': 'Rename folder',
       if (view.isEmpty) 'move': 'Move folder into…',
     });
@@ -449,7 +483,9 @@ class _DriveHomeState extends State<DriveHome> {
     final inside = _drive.byId.values
         .where((i) => i.box == view && _visible(i) && (i.folder == path || i.folder.startsWith('$path/')))
         .toList();
-    if (choice == 'rename') {
+    if (choice == 'color') {
+      await _pickColor(path);
+    } else if (choice == 'rename') {
       await _renameFolder(path);
     } else if (choice == 'move') {
       await _moveFolder(path);
@@ -917,7 +953,7 @@ class _DriveHomeState extends State<DriveHome> {
           Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
             Text(mb(total), style: text.headlineMedium?.copyWith(fontWeight: FontWeight.w700)),
             const SizedBox(width: 10),
-            Expanded(child: Text('${all.length} files${loading ? ', updating…' : ''}', style: text.bodyMedium)),
+            Expanded(child: Text('${all.length} ${t('files')}${loading ? ', ${t('Updating…')}' : ''}', style: text.bodyMedium)),
           ]),
           const SizedBox(height: 8),
           ClipRRect(
@@ -939,7 +975,7 @@ class _DriveHomeState extends State<DriveHome> {
               Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.circle, size: 9, color: _kindColors[k] ?? const Color(0xFF6E6A8F)),
                 const SizedBox(width: 4),
-                Text(k, style: text.bodySmall),
+                Text(t(k), style: text.bodySmall),
               ]),
           ]),
           if (error != null) Text(error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
@@ -950,7 +986,10 @@ class _DriveHomeState extends State<DriveHome> {
   }
 
   Widget _folderCard(String name, String path, int count, int size) {
-    final color = _folderColors[name.codeUnits.fold<int>(0, (a, b) => a + b) % _folderColors.length];
+    final chosen = colors[path];
+    final color = chosen != null
+        ? Color(chosen)
+        : _folderColors[name.codeUnits.fold<int>(0, (a, b) => a + b) % _folderColors.length];
     final text = Theme.of(context).textTheme;
     return Material(
       color: color.withValues(alpha: 0.14),
@@ -969,7 +1008,7 @@ class _DriveHomeState extends State<DriveHome> {
             ]),
             const Spacer(),
             Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
-            Text('$count files, ${mb(size)}', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodySmall),
+            Text('$count ${t('files')}, ${mb(size)}', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.bodySmall),
           ]),
         ),
       ),
@@ -991,6 +1030,41 @@ class _DriveHomeState extends State<DriveHome> {
           onLongPress: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const MascotScreen())),
         ),
       );
+
+  Map<String, int> colors = {}; // folder path -> chosen color
+
+  Future<void> _toggleLanguage() async {
+    setState(() => _bangla = !_bangla);
+    await (await SharedPreferences.getInstance()).setBool('lang_bn', _bangla);
+  }
+
+  Future<void> _pickColor(String path) async {
+    const choices = [
+      Color(0xFF8B7CFF), Color(0xFF2FC5A8), Color(0xFFF2B44C), Color(0xFFEF6F8E), Color(0xFF4DA8F0),
+      Color(0xFFE5484D), Color(0xFF46A758), Color(0xFFF76B15), Color(0xFFD6409F), Color(0xFF00A2C7),
+      Color(0xFFA18072), Color(0xFF8B8D98),
+    ];
+    final picked = await showModalBottomSheet<int>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Wrap(spacing: 14, runSpacing: 14, children: [
+            for (final color in choices)
+              InkWell(
+                onTap: () => Navigator.pop(ctx, color.toARGB32()),
+                child: CircleAvatar(radius: 24, backgroundColor: color),
+              ),
+            TextButton(onPressed: () => Navigator.pop(ctx, 0), child: Text(_bangla ? 'আগের রং' : 'Default')),
+          ]),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => picked == 0 ? colors.remove(path) : colors[path] = picked);
+    await (await SharedPreferences.getInstance())
+        .setStringList('folder_colors', [for (final e in colors.entries) '${e.key}\t${e.value}']);
+  }
 
   List<_Item> listed = []; // the files now on screen, for "Select first 50"
 
@@ -1427,15 +1501,15 @@ class _DriveHomeState extends State<DriveHome> {
                       ? _move()
                       : _mark(v, true),
           itemBuilder: (_) => [
-            const PopupMenuItem(value: 'first50', child: Text('Select first 50')),
-            const PopupMenuItem(value: 'between', child: Text('Select range')),
-            const PopupMenuItem(value: 'details', child: Text('Selection details')),
-            const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
-            const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
-            if (view.isEmpty && selected.length == 1) const PopupMenuItem(value: 'rename', child: Text('Rename')),
-            if (view.isEmpty) const PopupMenuItem(value: 'move', child: Text('Move to folder')),
-            if (view.isEmpty) const PopupMenuItem(value: 'ar', child: Text('Archive')),
-            if (view.isEmpty) const PopupMenuItem(value: 'hd', child: Text('Hide')),
+            PopupMenuItem(value: 'first50', child: Text(t('Select first 50'))),
+            PopupMenuItem(value: 'between', child: Text(t('Select range'))),
+            PopupMenuItem(value: 'details', child: Text(t('Selection details'))),
+            PopupMenuItem(value: 'phone', child: Text(t('Download to phone'))),
+            PopupMenuItem(value: 'offline', child: Text(t('Save for offline'))),
+            if (view.isEmpty && selected.length == 1) PopupMenuItem(value: 'rename', child: Text(t('Rename'))),
+            if (view.isEmpty) PopupMenuItem(value: 'move', child: Text(t('Move to folder'))),
+            if (view.isEmpty) PopupMenuItem(value: 'ar', child: Text(t('Archive'))),
+            if (view.isEmpty) PopupMenuItem(value: 'hd', child: Text(t('Hide'))),
           ],
         ),
       ],
@@ -1836,6 +1910,8 @@ class _DriveHomeState extends State<DriveHome> {
                     duplicates = true;
                     selected.clear();
                   });
+                } else if (v == 'lang') {
+                  _toggleLanguage();
                 } else if (v == 'shuffle') {
                   _shuffle(shown);
                 } else if (v == 'years') {
@@ -1865,28 +1941,29 @@ class _DriveHomeState extends State<DriveHome> {
                 }
               },
               itemBuilder: (_) => [
-                const PopupMenuItem(value: 'backup', child: Text('Back up now')),
-                const PopupMenuItem(value: 'pending', child: Text('What is not backed up?')),
-                const PopupMenuItem(value: 'recent', child: Text('Recently added')),
-                const PopupMenuItem(value: 'large', child: Text('Large files')),
-                const PopupMenuItem(value: 'folders', child: Text('Biggest folders')),
-                const PopupMenuItem(value: 'years', child: Text('By year')),
-                const PopupMenuItem(value: 'shuffle', child: Text('Shuffle slideshow')),
-                CheckedPopupMenuItem(value: 'ask', checked: askLarge, child: const Text('Ask before big downloads')),
+                PopupMenuItem(value: 'lang', child: Text(_bangla ? 'English' : 'বাংলা ভাষা')),
+                PopupMenuItem(value: 'backup', child: Text(t('Back up now'))),
+                PopupMenuItem(value: 'pending', child: Text(t('What is not backed up?'))),
+                PopupMenuItem(value: 'recent', child: Text(t('Recently added'))),
+                PopupMenuItem(value: 'large', child: Text(t('Large files'))),
+                PopupMenuItem(value: 'folders', child: Text(t('Biggest folders'))),
+                PopupMenuItem(value: 'years', child: Text(t('By year'))),
+                PopupMenuItem(value: 'shuffle', child: Text(t('Shuffle slideshow'))),
+                CheckedPopupMenuItem(value: 'ask', checked: askLarge, child: Text(t('Ask before big downloads'))),
                 PopupMenuItem(value: 'cols', child: Text('Grid size: $columns')),
-                const PopupMenuItem(value: 'type', child: Text('Filter by type')),
-                const PopupMenuItem(value: 'month', child: Text('Go to month')),
-                const PopupMenuItem(value: 'dups', child: Text('Find duplicates')),
+                PopupMenuItem(value: 'type', child: Text(t('Filter by type'))),
+                PopupMenuItem(value: 'month', child: Text(t('Go to month'))),
+                PopupMenuItem(value: 'dups', child: Text(t('Find duplicates'))),
                 if (tab == 1) PopupMenuItem(value: 'bymonth', child: Text(byMonth ? 'Group by day' : 'Group by month')),
-                if (tab == 0) const PopupMenuItem(value: 'sort', child: Text('Sort by…')),
+                if (tab == 0) PopupMenuItem(value: 'sort', child: Text(t('Sort by…'))),
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
-                const PopupMenuItem(value: 'space', child: Text('Free up space')),
-                const PopupMenuItem(value: 'ar', child: Text('Archive')),
-                const PopupMenuItem(value: 'hd', child: Text('Hidden')),
-                const PopupMenuItem(value: 'tr', child: Text('Trash')),
-                const PopupMenuItem(value: 'offline', child: Text('Offline files')),
-                const PopupMenuItem(value: 'settings', child: Text('Settings')),
-                const PopupMenuItem(value: 'all', child: Text('Read everything again')),
+                PopupMenuItem(value: 'space', child: Text(t('Free up space'))),
+                PopupMenuItem(value: 'ar', child: Text(t('Archive'))),
+                PopupMenuItem(value: 'hd', child: Text(t('Hidden'))),
+                PopupMenuItem(value: 'tr', child: Text(t('Trash'))),
+                PopupMenuItem(value: 'offline', child: Text(t('Offline files'))),
+                PopupMenuItem(value: 'settings', child: Text(t('Settings'))),
+                PopupMenuItem(value: 'all', child: Text(t('Read everything again'))),
               ],
             ),
           ],
@@ -1914,7 +1991,8 @@ class _DriveHomeState extends State<DriveHome> {
               ]),
             ),
           _backupCard(),
-          if (!home) _summary(results, total),
+          if (!home && (error != null || loading))
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: Text(error ?? t('Updating…'))),
           if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
             _breadcrumb(),
           if (filtered)
@@ -1987,11 +2065,11 @@ class _DriveHomeState extends State<DriveHome> {
           });
           SharedPreferences.getInstance().then((p) => p.setInt('drive_tab2', t));
         },
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded), label: 'Home'),
-          NavigationDestination(icon: Icon(Icons.folder_outlined), selectedIcon: Icon(Icons.folder_rounded), label: 'Files'),
-          NavigationDestination(icon: Icon(Icons.photo_library_outlined), selectedIcon: Icon(Icons.photo_library), label: 'Gallery'),
-          NavigationDestination(icon: Icon(Icons.settings_outlined), label: 'Settings'),
+        destinations: [
+          NavigationDestination(icon: const Icon(Icons.home_outlined), selectedIcon: const Icon(Icons.home_rounded), label: t('Home')),
+          NavigationDestination(icon: const Icon(Icons.folder_outlined), selectedIcon: const Icon(Icons.folder_rounded), label: t('Files')),
+          NavigationDestination(icon: const Icon(Icons.photo_library_outlined), selectedIcon: const Icon(Icons.photo_library), label: t('Gallery')),
+          NavigationDestination(icon: const Icon(Icons.settings_outlined), label: t('Settings')),
         ],
       );
 
@@ -2024,8 +2102,8 @@ class _DriveHomeState extends State<DriveHome> {
           decoration: BoxDecoration(color: color.withValues(alpha: 0.16), borderRadius: BorderRadius.circular(14)),
           child: Icon(icon, color: color),
         ),
-        title: Text(title),
-        subtitle: Text(detail),
+        title: Text(t(title)),
+        subtitle: Text(t(detail)),
         trailing: const Icon(Icons.chevron_right_rounded),
         onTap: onTap,
       );
@@ -2046,7 +2124,7 @@ class _DriveHomeState extends State<DriveHome> {
     final kinds = size.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
     Color colorOf(String k) => _kindColors[k] ?? _folderColors[3 + k.length % 2];
     Widget heading(String title) => SliverToBoxAdapter(
-          child: Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 4), child: Text(title, style: text.titleMedium)),
+          child: Padding(padding: const EdgeInsets.fromLTRB(20, 10, 20, 4), child: Text(t(title), style: text.titleMedium)),
         );
 
     return [
@@ -2078,7 +2156,7 @@ class _DriveHomeState extends State<DriveHome> {
           child: _summary(all, total),
         ),
         for (final k in kinds)
-          _row(_kindIcons[k]!, colorOf(k), k, '${count[k]} files, ${mb(size[k]!)}', () => setState(() {
+          _row(_kindIcons[k]!, colorOf(k), k, '${count[k]} ${t('files')}, ${mb(size[k]!)}', () => setState(() {
                 kind = k;
                 tab = 0;
                 selected.clear();
@@ -2309,12 +2387,12 @@ class _ViewerState extends State<_Viewer> {
               },
               itemBuilder: (_) => [
                 PopupMenuItem(value: 'slides', child: Text(slides == null ? 'Slideshow' : 'Stop slideshow')),
-                const PopupMenuItem(value: 'phone', child: Text('Download to phone')),
-                const PopupMenuItem(value: 'offline', child: Text('Save for offline')),
-                if (item.box.isEmpty) const PopupMenuItem(value: 'rename', child: Text('Rename')),
-                if (item.box.isEmpty) const PopupMenuItem(value: 'move', child: Text('Move to folder')),
-                const PopupMenuItem(value: 'open', child: Text('Open with…')),
-                const PopupMenuItem(value: 'info', child: Text('Details')),
+                PopupMenuItem(value: 'phone', child: Text(t('Download to phone'))),
+                PopupMenuItem(value: 'offline', child: Text(t('Save for offline'))),
+                if (item.box.isEmpty) PopupMenuItem(value: 'rename', child: Text(t('Rename'))),
+                if (item.box.isEmpty) PopupMenuItem(value: 'move', child: Text(t('Move to folder'))),
+                PopupMenuItem(value: 'open', child: Text(t('Open with…'))),
+                PopupMenuItem(value: 'info', child: Text(t('Details'))),
               ],
             ),
           ],
