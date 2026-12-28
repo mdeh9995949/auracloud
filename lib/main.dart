@@ -308,7 +308,8 @@ class _LoginScreenState extends State<LoginScreen> {
       if (_entering) return;
       _entering = true;
       try {
-        await cloud.ensureStorage(); // creates the group + "Backups" folder when missing
+        // only the old group needs this, so it does not hold up the main page
+        cloud.ensureStorage().catchError((Object e) => debugPrint('Old group: $e'));
         await schedule();
         await requestNotificationPermission();
         if (!mounted) return;
