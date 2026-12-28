@@ -1562,7 +1562,12 @@ class _BackupOptionsState extends State<BackupOptions> {
         value: p.getBool('backup_charging') ?? false,
         onChanged: (v) => _set('backup_charging', v),
       ),
-      ListTile(leading: const Icon(Icons.history), title: Text(tr('Last backup')), subtitle: Text(_last())),
+      ListTile(
+        leading: const Icon(Icons.history),
+        title: Text(tr('Last backup')),
+        subtitle: Text([_last(), if ((p.getString('backup_last_error') ?? '').isNotEmpty) p.getString('backup_last_error')!].join('\n'),
+            maxLines: 4, overflow: TextOverflow.ellipsis),
+      ),
       ListTile(
         leading: const Icon(Icons.brightness_6),
         title: Text(tr('Theme')),
