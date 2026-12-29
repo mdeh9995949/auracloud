@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
@@ -213,10 +215,10 @@ const _bn = {
   'Ask before big downloads': 'বড় ডাউনলোডের আগে জিজ্ঞেস করো', 'Filter by type': 'ধরন অনুযায়ী',
   'Go to month': 'মাসে যান', 'Find duplicates': 'ডুপ্লিকেট খুঁজুন', 'Sort by…': 'সাজান…',
   'Free up space': 'জায়গা খালি করুন', 'Read everything again': 'সব আবার পড়ুন',
-  'Select first 50': 'প্রথম ৫০টি সিলেক্ট', 'Select range': 'মাঝের সব সিলেক্ট',
+  'Select all': 'সব সিলেক্ট', 'Select range': 'মাঝের সব সিলেক্ট',
   'Selection details': 'সিলেক্ট করার হিসাব', 'Download to phone': 'ফোনে ডাউনলোড',
   'Save for offline': 'অফলাইনে রাখুন', 'Rename': 'নাম বদলান', 'Move to folder': 'ফোল্ডারে সরান',
-  'Hide': 'লুকান', 'Save a copy to…': 'ফোনের ফোল্ডারে কপি করুন…',
+  'Hide': 'লুকান', 'All': 'সব', 'Albums': 'অ্যালবাম', 'Save a copy to…': 'ফোনের ফোল্ডারে কপি করুন…',
   'Cancel': 'বাতিল', 'Start': 'শুরু', 'Save': 'সেভ', 'Close': 'বন্ধ', 'Download': 'ডাউনলোড',
   'Move to Trash': 'ট্র্যাশে সরান', 'Delete forever': 'চিরতরে মুছুন', 'Rename folder': 'ফোল্ডারের নাম বদলান',
   'Rename file': 'ফাইলের নাম বদলান', 'New folder name': 'নতুন ফোল্ডারের নাম', '➕ New folder…': '➕ নতুন ফোল্ডার…',
@@ -224,7 +226,7 @@ const _bn = {
   'You can restore them from the Trash. Nothing is deleted from the channel.': 'ট্র্যাশ থেকে ফেরত আনা যাবে। চ্যানেল থেকে কিছু মুছবে না।',
   'Newest first': 'নতুন আগে', 'Oldest first': 'পুরোনো আগে', 'Name': 'নাম অনুযায়ী', 'Largest first': 'বড় আগে',
   'Pin to the top': 'উপরে পিন করুন', 'Unpin folder': 'পিন সরান', 'Folder details': 'ফোল্ডারের হিসাব',
-  'Open and select its files (up to 50)': 'খুলে ফাইল সিলেক্ট করুন (৫০টি পর্যন্ত)', 'Move folder into…': 'ফোল্ডার সরান…',
+  'Open and select its files': 'খুলে ফাইল সিলেক্ট করুন ', 'Move folder into…': 'ফোল্ডার সরান…',
   'On this day': 'আজকের এই দিনে', 'Pinned folders': 'পিন করা ফোল্ডার', 'Press back again to exit': 'বের হতে আবার ব্যাক চাপুন',
   'Today': 'আজ', 'Yesterday': 'গতকাল', 'Good morning': 'সুপ্রভাত', 'Good afternoon': 'শুভ অপরাহ্ন',
   'Good evening': 'শুভ সন্ধ্যা', 'Good night': 'শুভ রাত্রি', 'No backup yet': 'এখনো ব্যাকআপ হয়নি',
@@ -328,6 +330,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   void dispose() {
     BackupService.status.removeListener(_backupChanged);
     bangla.removeListener(_relabel);
+    dragTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _shareChannel.setMethodCallHandler(null);
     super.dispose();
@@ -539,7 +542,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     final choice = await _choose({
       'pin': pins.contains(path) ? 'Unpin folder' : 'Pin to the top',
       'details': 'Folder details',
-      'select': 'Open and select its files (up to 50)',
+      'select': 'Open and select its files',
       'color': bangla.value ? 'ফোল্ডারের রং বদলান' : 'Change folder color',
       if (view.isEmpty) 'rename': 'Rename folder',
       if (view.isEmpty) 'move': 'Move folder into…',
@@ -565,7 +568,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         folder = path;
         selected
           ..clear()
-          ..addAll(direct.take(50).map((i) => i.id));
+          ..addAll(direct.map((i) => i.id));
       });
     }
   }
@@ -750,8 +753,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   void _selectAll(List<_Item> list) => setState(() {
         selected
           ..clear()
-          ..addAll(list.take(50).map((i) => i.id));
-        if (list.length > 50) toast('Selected the first 50 of ${list.length}');
+          ..addAll(list.map((i) => i.id));
       });
 
   /// Fills the gap between the first and last selected file, in the order shown.
@@ -1075,7 +1077,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
       borderRadius: BorderRadius.circular(18),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
-        onTap: () => setState(() => folder = path),
+        onTap: () => setState(() {
+          tab = 0;
+          folder = path;
+        }),
         onLongPress: () => _folderMenu(path),
         child: Padding(
           padding: const EdgeInsets.all(14),
@@ -1322,6 +1327,128 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     );
   }
 
+  bool bulk = false;
+  String? dragAnchor;
+  Set<String> dragBase = {};
+  Offset dragFrom = Offset.zero, dragAt = Offset.zero;
+  Timer? dragTimer;
+  int galleryTab = 0; // All, Photos, Videos, Albums
+
+  /// The file under the finger, if any.
+  String? _idAt(Offset at) {
+    final result = HitTestResult();
+    WidgetsBinding.instance.hitTestInView(result, at, View.of(context).viewId);
+    for (final entry in result.path) {
+      final target = entry.target;
+      if (target is RenderMetaData && target.metaData is _Pick) return (target.metaData as _Pick).id;
+    }
+    return null;
+  }
+
+  void _dragStart(Offset at) {
+    final id = _idAt(at);
+    if (id == null || uploading != null) return;
+    HapticFeedback.selectionClick();
+    dragAnchor = id;
+    dragBase = {...selected};
+    dragFrom = dragAt = at;
+    setState(() => selected.add(id));
+    dragTimer?.cancel();
+    dragTimer = Timer.periodic(const Duration(milliseconds: 16), (_) => _autoScroll());
+  }
+
+  /// Selects everything between where the finger went down and where it is now.
+  void _dragTo(Offset at) {
+    dragAt = at;
+    final id = dragAnchor == null ? null : _idAt(at);
+    if (id == null) return;
+    var a = listed.indexWhere((i) => i.id == dragAnchor), b = listed.indexWhere((i) => i.id == id);
+    if (a < 0 || b < 0) return;
+    if (a > b) {
+      final swap = a;
+      a = b;
+      b = swap;
+    }
+    setState(() => selected
+      ..clear()
+      ..addAll(dragBase)
+      ..addAll(listed.sublist(a, b + 1).map((i) => i.id)));
+  }
+
+  /// Scrolls while the finger rests near the bottom or the top.
+  void _autoScroll() {
+    final list = PrimaryScrollController.maybeOf(context);
+    if (list == null || !list.hasClients) return;
+    final height = MediaQuery.sizeOf(context).height;
+    var step = 0.0;
+    if (dragAt.dy > height - 190 && dragAt.dy > dragFrom.dy + 20) {
+      step = 6 + (dragAt.dy - (height - 190)) * .15;
+    } else if (dragAt.dy < 230 && dragAt.dy < dragFrom.dy - 20) {
+      step = -6 - (230 - dragAt.dy) * .15;
+    }
+    if (step == 0) return;
+    list.jumpTo((list.offset + step).clamp(0.0, list.position.maxScrollExtent));
+    _dragTo(dragAt);
+  }
+
+  void _dragEnd() {
+    dragAnchor = null;
+    dragTimer?.cancel();
+  }
+
+  bool _inGalleryTab(_Item i) =>
+      galleryTab == 1 ? i.mime.startsWith('image/') : galleryTab == 2 ? i.mime.startsWith('video/') : true;
+
+  Widget _galleryBar() => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: Material(
+          color: Theme.of(context).navigationBarTheme.backgroundColor,
+          borderRadius: BorderRadius.circular(30),
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: Row(children: [
+              for (var n = 0; n < 4; n++)
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(24),
+                    onTap: () => setState(() => galleryTab = n),
+                    child: Container(
+                      height: 40,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: galleryTab == n ? Theme.of(context).colorScheme.primaryContainer : null,
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      child: Text(tr(const ['All', 'Photos', 'Videos', 'Albums'][n]), style: const TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+        ),
+      );
+
+  /// Folders that hold photos or videos.
+  List<Widget> _albumSlivers(List<_Item> all) {
+    final count = <String, int>{}, size = <String, int>{};
+    for (final i in all.where((i) => i.isMedia && i.folder.isNotEmpty)) {
+      count[i.folder] = (count[i.folder] ?? 0) + 1;
+      size[i.folder] = (size[i.folder] ?? 0) + i.size;
+    }
+    final paths = count.keys.toList()..sort((a, b) => count[b]!.compareTo(count[a]!));
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.all(12),
+        sliver: SliverGrid(
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2, mainAxisSpacing: 10, crossAxisSpacing: 10, mainAxisExtent: 124),
+          delegate: SliverChildBuilderDelegate(childCount: paths.length,
+              (_, i) => _folderCard(paths[i].split('/').last, paths[i], count[paths[i]]!, size[paths[i]]!)),
+        ),
+      ),
+    ];
+  }
+
   Map<String, int> colors = {}; // folder path -> chosen color
 
   Future<void> _toggleLanguage() async {
@@ -1459,8 +1586,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
 
   Widget _gridTile(_Item item, List<_Item> list, {bool name = false}) => GestureDetector(
         onTap: () => selected.isEmpty ? _view(item, list) : _toggle(item),
-        onLongPress: () => _toggle(item),
-        child: Stack(fit: StackFit.expand, children: [
+        child: MetaData(
+          metaData: _Pick(item.id),
+          behavior: HitTestBehavior.opaque,
+          child: Stack(fit: StackFit.expand, children: [
           ColoredBox(color: Colors.white10, child: _thumbView(item)),
           if (item.mime.startsWith('video/'))
             const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
@@ -1479,7 +1608,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
               color: Colors.black45,
               child: Align(alignment: Alignment.topRight, child: Icon(Icons.check_circle, color: Colors.white)),
             ),
-        ]),
+        ])),
       );
 
   /// Files and size by kind, shown when the count line is tapped.
@@ -1620,17 +1749,27 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   /// Runs [job] on each selected file, showing progress.
   Future<void> _each(String doing, Future<void> Function(_Item) job) async {
     final list = _chosen;
-    if (list.length > 50) {
-      toast('Select up to 50 files at once.');
-      return;
-    }
     var done = 0;
+    bulk = true;
+    stopFolder = false;
     try {
       await cloud.ensureOpen();
       for (final item in list) {
-        if (mounted) setState(() => uploading = '$doing ${done + 1} of ${list.length}…');
-        await job(item);
+        if (stopFolder || !mounted) break;
+        setState(() => uploading = '$doing ${done + 1} of ${list.length}…');
+        for (var attempt = 0;; attempt++) {
+          try {
+            await job(item);
+            break;
+          } catch (e) {
+            // Telegram asks to slow down when many edits come at once
+            final wait = RegExp(r'retry after (\d+)').firstMatch('$e');
+            if (wait == null || attempt >= 3) rethrow;
+            await Future<void>.delayed(Duration(seconds: int.parse(wait[1]!) + 1));
+          }
+        }
         done++;
+        if (done % 50 == 0) await _drive.save();
       }
       toast('Done: $done file${done == 1 ? '' : 's'}');
     } catch (e) {
@@ -1639,6 +1778,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     try {
       await _drive.save();
     } catch (_) {}
+    bulk = false;
     if (mounted) {
       setState(() {
         uploading = null;
@@ -1729,6 +1869,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   }
 
   Future<void> _shareSelected() async {
+    if (selected.length > 100) {
+      toast('Other apps cannot take that many. Share up to 100 at a time.');
+      return;
+    }
     final copies = <XFile>[];
     final root = '${(await getTemporaryDirectory()).path}/aura_share/${DateTime.now().millisecondsSinceEpoch}';
     await _each('Preparing', (item) async {
@@ -1796,7 +1940,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
               : v == 'details'
               ? _showStorage(_chosen)
               : v == 'first50'
-              ? setState(() => selected.addAll(listed.take(selected.length < 50 ? 50 - selected.length : 0).map((i) => i.id)))
+              ? setState(() => selected.addAll(listed.map((i) => i.id)))
               : v == 'offline'
               ? _offlineSelected()
               : v == 'phone'
@@ -1807,7 +1951,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                       ? _move()
                       : _mark(v, true),
           itemBuilder: (_) => [
-            PopupMenuItem(value: 'first50', child: Text(tr('Select first 50'))),
+            PopupMenuItem(value: 'first50', child: Text(tr('Select all'))),
             PopupMenuItem(value: 'between', child: Text(tr('Select range'))),
             PopupMenuItem(value: 'details', child: Text(tr('Selection details'))),
             PopupMenuItem(value: 'phone', child: Text(tr('Download to phone'))),
@@ -2086,7 +2230,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
       SliverList(
         delegate: SliverChildBuilderDelegate(childCount: rows, (_, i) {
           final item = files[i];
-          return ListTile(
+          return MetaData(
+            metaData: _Pick(item.id),
+            behavior: HitTestBehavior.opaque,
+            child: ListTile(
             leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
             title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text(searching && item.folder.isNotEmpty ? '${mb(item.size)} · ${item.folder}' : mb(item.size),
@@ -2096,7 +2243,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 ? const Icon(Icons.check_circle)
                 : IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
             onTap: () => selected.isEmpty ? _view(item, files) : _toggle(item),
-            onLongPress: () => _toggle(item),
+          ),
           );
         }),
       ),
@@ -2110,11 +2257,11 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
 
   List<Widget> _photoSlivers(List<_Item> all) {
     final days = <String, List<_Item>>{};
-    for (final item in all.where((i) => i.isMedia && (!favoritesOnly || i.favorite))) {
+    for (final item in all.where((i) => i.isMedia && _inGalleryTab(i) && (!favoritesOnly || i.favorite))) {
       final t = DateTime.fromMillisecondsSinceEpoch(item.modified);
       (days[byMonth ? '${_monthName(t.month)} ${t.year}' : _dayLabel(t)] ??= []).add(item);
     }
-    listed = all.where((i) => i.isMedia && (!favoritesOnly || i.favorite)).toList();
+    listed = all.where((i) => i.isMedia && _inGalleryTab(i) && (!favoritesOnly || i.favorite)).toList();
     return [
       if (view.isEmpty && query == null && !filtered) _onThisDay(all),
       for (final day in days.entries) ...[
@@ -2304,6 +2451,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 Expanded(child: Text(uploading!, maxLines: 2, overflow: TextOverflow.ellipsis)),
                 if (uploading!.startsWith('Changing folder'))
                   TextButton(onPressed: () => stopFolder = true, child: const Text('Stop')),
+                if (bulk) TextButton(onPressed: () => stopFolder = true, child: const Text('Stop')),
                 if (uploading!.startsWith('Uploading'))
                   TextButton(
                     onPressed: () {
@@ -2319,6 +2467,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
             Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: Text(error ?? tr('Updating…'))),
           if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
             _breadcrumb(),
+          if (tab == 1 && view.isEmpty) _galleryBar(),
           if (filtered)
             Wrap(spacing: 8, children: [
               InputChip(
@@ -2329,7 +2478,12 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
           Expanded(
             child: RefreshIndicator(
               onRefresh: _sync,
-              child: Scrollbar(
+              child: GestureDetector(
+                onLongPressStart: (d) => _dragStart(d.globalPosition),
+                onLongPressMoveUpdate: (d) => _dragTo(d.globalPosition),
+                onLongPressEnd: (_) => _dragEnd(),
+                onLongPressCancel: _dragEnd,
+                child: Scrollbar(
                 interactive: true,
                 thickness: 10,
                 radius: const Radius.circular(5),
@@ -2339,10 +2493,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 slivers: home
                     ? _homeSlivers(all)
                     : tab == 1
-                        ? _photoSlivers(results)
+                        ? (galleryTab == 3 && view.isEmpty ? _albumSlivers(results) : _photoSlivers(results))
                         : _fileSlivers(results, searching: words.isNotEmpty || filtered || tab == 2),
               ),
-              ),
+              )),
             ),
           ),
         ]),
@@ -2778,4 +2932,10 @@ class _ViewerState extends State<_Viewer> {
           itemBuilder: (_, i) => _page(widget.items[i]),
         ),
       );
+}
+
+/// Marks a tile or row, so that a dragging finger can tell which file it is over.
+class _Pick {
+  final String id;
+  const _Pick(this.id);
 }
