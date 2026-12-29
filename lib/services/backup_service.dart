@@ -1,3 +1,4 @@
+import 'dart:io';
 // Album-filtered auto-backup + the WorkManager entry point.
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -36,7 +37,7 @@ void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     WidgetsFlutterBinding.ensureInitialized();
     try {
-      await checkOnThisDay();
+      if (task != 'aura_continue') await checkOnThisDay();
     } catch (e) {
       debugPrint('AuraCloud memories failed: $e');
     }
@@ -60,7 +61,7 @@ Future<void> runBackgroundBackup() async {
 
   final p = await SharedPreferences.getInstance();
   await p.reload();
-  if ((p.getStringList(_kAlbums) ?? const []).isEmpty) return; // nothing enabled
+  if ((p.getStringList(_kAlbums) ?? const []).isEmpty && !(p.getBool('backup_whatsapp') ?? false)) return;
   if (!(await PhotoManager.requestPermissionExtend()).hasAccess) return;
 
   final cloud = TelegramCloud();
@@ -68,7 +69,8 @@ Future<void> runBackgroundBackup() async {
     await cloud.init(apiId: id, apiHash: hash, background: true);
     await cloud.waitReady();
     await cloud.ensureStorage(); // also creates the "Backups" folder
-    await BackupService(cloud).run(limit: 40);
+    // Android stops a background job after 10 minutes, so stop early and queue the rest.
+    await BackupService(cloud).run(budget: const Duration(minutes: 8));
   } on LoginRequiredException {
     return;
   } on TdBusyException {
@@ -115,7 +117,7 @@ class BackupService {
   }
 
   /// Uploads items from enabled albums that were not backed up yet. Returns the upload count.
-  Future<int> run({int? limit}) async {
+  Future<int> run({int? limit, Duration? budget}) async {
     if (_running) return 0;
     _running = true;
     _pause = false;
@@ -126,12 +128,20 @@ class BackupService {
     void report({bool running = true}) => status.value = BackupStatus(
         done: i, total: total, uploaded: uploaded, failed: failed, running: running,
         paused: running && _pause, cancelled: _cancel, current: current, error: error);
+    final clock = Stopwatch()..start();
+    var unfinished = false;
+    bool outOfTime() {
+      if (budget == null || clock.elapsed < budget) return false;
+      return unfinished = true;
+    }
+
     report();
     try {
       final p = await SharedPreferences.getInstance();
       await p.reload();
       final on = (p.getStringList(_kAlbums) ?? const []).toSet();
-      if (on.isEmpty) return 0;
+      final whatsApp = p.getBool('backup_whatsapp') ?? false;
+      if (on.isEmpty && !whatsApp) return 0;
       final done = (p.getStringList(_kDone) ?? const []).toSet();
 
       // Only what is not in the channel yet. The folder is the phone folder, e.g. DCIM/Screenshots.
@@ -155,8 +165,10 @@ class BackupService {
       }
 
       final list = todo.values.toList();
-      total = list.length;
+      final chats = whatsApp ? await _whatsAppFiles(done, index) : <File>[];
+      total = list.length + chats.length;
       for (final a in list) {
+        if (outOfTime()) break;
         while (_pause && !_cancel) {
           report();
           await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -218,7 +230,34 @@ class BackupService {
         report();
         if (inRow >= 5) break; // something is wrong for every file, so stop
       }
+      // WhatsApp: everything, including voice notes and documents the gallery does not list.
+      for (final f in chats) {
+        while (_pause && !_cancel) {
+          report();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        if (_cancel || inRow >= 5 || outOfTime()) break;
+        current = f.uri.pathSegments.last;
+        report();
+        try {
+          final size = await f.length();
+          final folders = f.parent.path.split('/Media').last.split('/').where((s) => s.isNotEmpty);
+          await uploadToDrive(cloud, index, f, name: current, folderPath: ['WhatsApp', ...folders].join('/'));
+          done.add('wa:${f.path}|$size');
+          await p.setStringList(_kDone, done.toList());
+          uploaded++;
+          inRow = 0;
+        } catch (e) {
+          failed++;
+          inRow++;
+          error = '$current: $e';
+        }
+        i++;
+        report();
+      }
+      await p.setStringList(_kDone, done.toList());
       await PhotoManager.clearFileCache();
+      if (unfinished) await continueInBackground(delay: const Duration(minutes: 1));
       return uploaded;
     } finally {
       _running = false;
@@ -251,5 +290,49 @@ Future<void> _notifyBackup(int since) async {
         ? '$uploaded টি ফাইল ব্যাকআপ হয়েছে${failed == 0 ? '' : ', $failed টি ব্যর্থ'}'
         : 'Backed up $uploaded file${uploaded == 1 ? '' : 's'}${failed == 0 ? '' : ', $failed failed'}',
     const NotificationDetails(android: AndroidNotificationDetails('backup', 'Backup')),
+  );
+}
+
+/// Files under WhatsApp's media folders that are not in the channel yet. Needs "All files access".
+Future<List<File>> _whatsAppFiles(Set<String> done, DriveIndex index) async {
+  const roots = [
+    '/storage/emulated/0/Android/media/com.whatsapp/WhatsApp/Media',
+    '/storage/emulated/0/Android/media/com.whatsapp.w4b/WhatsApp Business/Media',
+    '/storage/emulated/0/WhatsApp/Media',
+  ];
+  final found = <File>[];
+  for (final root in roots) {
+    final dir = Directory(root);
+    if (!await dir.exists()) continue;
+    await for (final e in dir.list(recursive: true, followLinks: false).handleError((_) {})) {
+      if (e is! File) continue;
+      final rest = e.path.substring(root.length);
+      if (rest.contains('/.') || rest.startsWith('/Links')) continue; // hidden files, statuses
+      final size = await e.length();
+      final key = 'wa:${e.path}|$size';
+      if (size == 0 || done.contains(key)) continue;
+      if (index.has(e.uri.pathSegments.last, size: size)) {
+        done.add(key);
+      } else {
+        found.add(e);
+      }
+    }
+  }
+  return found;
+}
+
+/// Queues a backup that runs even if the app is closed.
+Future<void> continueInBackground({Duration delay = const Duration(minutes: 2)}) async {
+  final p = await SharedPreferences.getInstance();
+  if ((p.getStringList(_kAlbums) ?? const []).isEmpty && !(p.getBool('backup_whatsapp') ?? false)) return;
+  await Workmanager().registerOneOffTask(
+    'aura_continue',
+    'aura_continue',
+    initialDelay: delay,
+    existingWorkPolicy: ExistingWorkPolicy.replace,
+    constraints: Constraints(
+      networkType: (p.getBool('backup_mobile') ?? false) ? NetworkType.connected : NetworkType.unmetered,
+      requiresCharging: p.getBool('backup_charging') ?? false,
+    ),
   );
 }
