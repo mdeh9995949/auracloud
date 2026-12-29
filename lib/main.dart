@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
@@ -1550,6 +1551,18 @@ class _BackupOptionsState extends State<BackupOptions> {
               ),
           ]),
         ),
+      ),
+      SwitchListTile(
+        title: Text(bangla.value ? 'WhatsApp-এর সব মিডিয়া ব্যাকআপ' : 'Back up all WhatsApp media'),
+        subtitle: Text(bangla.value ? 'ছবি, ভিডিও, অডিও, ভয়েস নোট ও ডকুমেন্ট' : 'Photos, videos, audio, voice notes and documents'),
+        value: p.getBool('backup_whatsapp') ?? false,
+        onChanged: (v) async {
+          if (v && await const MethodChannel('auracloud/share').invokeMethod<bool>('allFiles') != true) {
+            toast(bangla.value ? '"All files access" চালু করে ফিরে আবার সুইচ চাপুন' : 'Turn on "All files access", come back and switch this on again');
+            return;
+          }
+          await _set('backup_whatsapp', v);
+        },
       ),
       SwitchListTile(
         title: Text(tr('Auto-backup on mobile data')),
