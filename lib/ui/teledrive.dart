@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -716,7 +717,14 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   /// "AuraCloud › DCIM › Screenshots": tap a part to jump there.
   Widget _breadcrumb() {
     final parts = folder.split('/');
-    return SingleChildScrollView(
+    var count = 0, size = 0;
+    for (final i in _drive.byId.values) {
+      if (i.box == view && _visible(i) && (i.folder == folder || i.folder.startsWith('$folder/'))) {
+        count++;
+        size += i.size;
+      }
+    }
+    final path = SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       reverse: true,
       child: Row(children: [
@@ -727,6 +735,13 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         ],
       ]),
     );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      path,
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+        child: Text('$count ${tr('files')}, ${mb(size)}', style: Theme.of(context).textTheme.bodySmall),
+      ),
+    ]);
   }
 
   /// Selects these files (up to 50), e.g. everything under one date.
@@ -1138,6 +1153,173 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     );
   }
 
+  /// True only if the cloud still holds this exact file: the message exists, is fully sent,
+  /// is not in Trash, belongs to [item] and has the same size.
+  Future<bool> _stillInCloud(_Item item, int length) async {
+    try {
+      final m = await cloud.td.call({'@type': 'getMessage', 'chat_id': _drive.chatId, 'message_id': item.messages[0]!});
+      if (m['sending_state'] != null) return false;
+      final caption = _drive.overrides[item.messages[0]!] ?? m['content']?['caption']?['text'] as String? ?? '';
+      if (!caption.startsWith('td1:')) return false;
+      final meta = jsonDecode(caption.substring(4)) as Map<String, dynamic>;
+      if (meta['id'] != item.id || meta['tr'] != null || meta['h'] != item.hash) return false;
+      for (final kind in ['document', 'video', 'audio', 'animation']) {
+        final file = m['content']?[kind]?[kind];
+        if (file != null) return file['size'] == length && file['remote']?['is_uploading_completed'] == true;
+      }
+      return false;
+    } catch (_) {
+      return false; // if it cannot be checked, the phone copy stays
+    }
+  }
+
+  /// Deletes photos from the phone only when an identical copy (same SHA-256) is in the cloud.
+  Future<void> _freePhone() async {
+    final bn = bangla.value;
+    if (loading || uploading != null || !_drive.finished) {
+      toast(bn ? 'তালিকা আপডেট শেষ হওয়া পর্যন্ত অপেক্ষা করুন' : 'Wait until the list has finished updating');
+      return;
+    }
+    if (!(await PhotoManager.requestPermissionExtend()).hasAccess) {
+      toast(tr('Photo access is off'));
+      return;
+    }
+    final albums = await BackupService(cloud).albums();
+    if (!mounted) return;
+    final albumId = await _choose({for (final a in albums) a.id: a.name});
+    if (albumId == null || !mounted) return;
+    final album = albums.firstWhere((a) => a.id == albumId);
+
+    final byHash = <String, _Item>{
+      for (final i in _drive.byId.values)
+        if (i.box.isEmpty && i.parts == 1 && i.hash != null && _visible(i)) i.hash!: i,
+    };
+    final sizes = {for (final i in byHash.values) i.size};
+
+    final progress = ValueNotifier<String>(bn ? 'মিলিয়ে দেখছি…' : 'Checking…');
+    final nav = Navigator.of(context, rootNavigator: true);
+    var stop = false, open = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: ValueListenableBuilder(valueListenable: progress, builder: (_, text, __) => Text(text)),
+          actions: [
+            TextButton(
+              onPressed: () {
+                stop = true;
+                open = false;
+                nav.pop();
+              },
+              child: Text(bn ? 'বাতিল' : 'Cancel'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final ids = <String>[];
+    var bytes = 0, seen = 0;
+    try {
+      await cloud.ensureOpen();
+      for (var page = 0; !stop && ids.length < 100; page++) {
+        final batch = await album.getAssetListPaged(page: page, size: 100);
+        if (batch.isEmpty) break;
+        for (final asset in batch) {
+          if (stop || ids.length >= 100) break;
+          seen++;
+          progress.value = bn ? '$seen টি দেখা হলো, ${ids.length} টি ক্লাউডে আছে' : 'Checked $seen, ${ids.length} are in the cloud';
+          final file = await asset.originFile;
+          if (file == null) continue;
+          final length = await file.length();
+          if (!sizes.contains(length)) continue;
+          final item = byHash[(await sha256.bind(file.openRead()).first).toString()];
+          if (item == null || item.size != length || !await _stillInCloud(item, length)) continue;
+          ids.add(asset.id);
+          bytes += length;
+        }
+      }
+    } catch (e) {
+      toast('$e');
+    }
+    if (open) nav.pop();
+    if (stop || !mounted) return;
+    if (ids.isEmpty) {
+      toast(bn ? 'মোছার মতো নিশ্চিত কোনো ফাইল পাওয়া যায়নি' : 'No file could be confirmed as safe to delete');
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bn ? 'ফোন থেকে ${ids.length} টি মুছবেন?' : 'Delete ${ids.length} from the phone?'),
+        content: Text(bn
+            ? '${album.name} · ${mb(bytes)}\n\nপ্রতিটির হুবহু কপি ক্লাউডে আছে। ফোন থেকে স্থায়ীভাবে মুছে যাবে। WhatsApp-এর মতো অ্যাপের চ্যাটেও এগুলো আর দেখা যাবে না।'
+            : '${album.name} · ${mb(bytes)}\n\nEach has an identical copy in the cloud. They will be permanently removed from the phone, including from chats in apps such as WhatsApp.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(bn ? 'বাতিল' : 'Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(bn ? 'মুছুন' : 'Delete', style: const TextStyle(color: Colors.redAccent)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) {
+      await PhotoManager.clearFileCache();
+      return;
+    }
+    try {
+      final gone = await PhotoManager.editor.deleteWithIds(ids);
+      await logTransfer('delete', '${gone.length} photos from the phone', album.name);
+      toast(bn ? '${gone.length} টি ফোন থেকে মোছা হলো' : 'Deleted ${gone.length} from the phone');
+    } catch (e) {
+      toast('$e');
+    }
+    await PhotoManager.clearFileCache();
+  }
+
+  void _help() {
+    final bn = bangla.value;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bn ? 'কীভাবে ব্যবহার করবেন' : 'How to use'),
+        content: SingleChildScrollView(
+          child: Text(bn
+              ? '• ফাইল বা ছবি চেপে ধরলে সিলেক্ট হয়।\n\n• ফোল্ডার চেপে ধরলে Pin, রং, নাম বদলানো ও সরানো।\n\n• তারিখের লাইনে চাপলে সেই দিনের ছবি সিলেক্ট হয়।\n\n• Trash থেকে ফেরত আনা যায়। Delete forever দিলে আর ফেরে না।\n\n• ফোনের জায়গা খালি: শুধু যেগুলোর হুবহু কপি ক্লাউডে আছে সেগুলোই মোছার জন্য দেখায়।'
+              : '• Long-press a file or photo to select it.\n\n• Long-press a folder to pin, color, rename or move it.\n\n• Tap a date to select that day.\n\n• Trash can be restored. Delete forever cannot.\n\n• Free phone space only offers files with an identical copy in the cloud.'),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(bn ? 'ঠিক আছে' : 'OK'))],
+      ),
+    );
+  }
+
+  void _details() {
+    final i = _chosen.first;
+    final d = DateTime.fromMillisecondsSinceEpoch(i.modified);
+    final bn = bangla.value;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bn ? 'ফাইলের তথ্য' : 'File details'),
+        content: SelectableText('${i.name}\n\n${bn ? 'ফোল্ডার' : 'Folder'}: ${i.folder.isEmpty ? '-' : i.folder}\n'
+            '${bn ? 'সাইজ' : 'Size'}: ${mb(i.size)}\n${bn ? 'তারিখ' : 'Date'}: ${d.day}/${d.month}/${d.year}'),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: i.name));
+              toast(bn ? 'নাম কপি হয়েছে' : 'Name copied');
+            },
+            child: Text(bn ? 'নাম কপি' : 'Copy name'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(bn ? 'ঠিক আছে' : 'OK')),
+        ],
+      ),
+    );
+  }
+
   Map<String, int> colors = {}; // folder path -> chosen color
 
   Future<void> _toggleLanguage() async {
@@ -1309,8 +1491,19 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     final kinds = count.keys.toList()..sort((a, b) => size[b]!.compareTo(size[a]!));
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (_) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
+        child: ListView(shrinkWrap: true, children: [
+          if (view.isEmpty)
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: Text(tr('Trash')),
+              trailing: Text(mb(_drive.byId.values.where((i) => i.box == 'tr' && _visible(i)).fold<int>(0, (a, i) => a + i.size))),
+              onTap: () {
+                Navigator.pop(context);
+                _show('tr');
+              },
+            ),
           for (final k in kinds)
             ListTile(title: Text(k), subtitle: Text('${count[k]} files'), trailing: Text(mb(size[k]!))),
         ]),
@@ -1592,7 +1785,9 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
           IconButton(icon: const Icon(Icons.delete_outline), tooltip: 'Move to Trash', onPressed: idle ? _trashSelected : null),
         PopupMenuButton<String>(
           enabled: idle,
-          onSelected: (v) => v == 'copy'
+          onSelected: (v) => v == 'info'
+              ? _details()
+              : v == 'copy'
               ? _saveCopy()
               : v == 'between'
               ? _selectBetween()
@@ -1614,6 +1809,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
             PopupMenuItem(value: 'between', child: Text(tr('Select range'))),
             PopupMenuItem(value: 'details', child: Text(tr('Selection details'))),
             PopupMenuItem(value: 'phone', child: Text(tr('Download to phone'))),
+            if (selected.length == 1) PopupMenuItem(value: 'info', child: Text(bangla.value ? 'ফাইলের তথ্য' : 'File details')),
             if (selected.length == 1) PopupMenuItem(value: 'copy', child: Text(tr('Save a copy to…'))),
             PopupMenuItem(value: 'offline', child: Text(tr('Save for offline'))),
             if (view.isEmpty && selected.length == 1) PopupMenuItem(value: 'rename', child: Text(tr('Rename'))),
@@ -2032,6 +2228,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   });
                 } else if (v == 'lang') {
                   _toggleLanguage();
+                } else if (v == 'freephone') {
+                  _freePhone();
+                } else if (v == 'help') {
+                  _help();
                 } else if (v == 'shuffle') {
                   _shuffle(shown);
                 } else if (v == 'years') {
@@ -2077,6 +2277,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 if (tab == 1) PopupMenuItem(value: 'bymonth', child: Text(byMonth ? 'Group by day' : 'Group by month')),
                 if (tab == 0) PopupMenuItem(value: 'sort', child: Text(tr('Sort by…'))),
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
+                PopupMenuItem(value: 'freephone', child: Text(bangla.value ? 'ফোনের জায়গা খালি করুন' : 'Free phone space')),
+                PopupMenuItem(value: 'help', child: Text(bangla.value ? 'সাহায্য' : 'Help')),
                 PopupMenuItem(value: 'space', child: Text(tr('Free up space'))),
                 PopupMenuItem(value: 'ar', child: Text(tr('Archive'))),
                 PopupMenuItem(value: 'hd', child: Text(tr('Hidden'))),
@@ -2351,6 +2553,16 @@ class _ViewerState extends State<_Viewer> {
   final zoom = TransformationController();
   bool zoomed = false;
   Timer? slides;
+  int seconds = 4;
+
+  void _nextSpeed() {
+    final wasRunning = slides != null;
+    if (wasRunning) _slideshow();
+    seconds = seconds == 4 ? 8 : seconds == 8 ? 2 : 4;
+    toast(bangla.value ? 'প্রতি ছবি $seconds সেকেন্ড' : '$seconds seconds per photo');
+    if (wasRunning) _slideshow();
+    setState(() {});
+  }
 
   void _slideshow() {
     if (slides != null) {
@@ -2361,7 +2573,7 @@ class _ViewerState extends State<_Viewer> {
       return;
     }
     setState(() {
-      slides = Timer.periodic(const Duration(seconds: 4), (_) {
+      slides = Timer.periodic(Duration(seconds: seconds), (_) {
         if (index >= widget.items.length - 1) {
           _slideshow();
         } else if (!zoomed) {
@@ -2529,6 +2741,8 @@ class _ViewerState extends State<_Viewer> {
               onSelected: (v) {
                 if (v == 'info') {
                   _info();
+                } else if (v == 'speed') {
+                  _nextSpeed();
                 } else if (v == 'slides') {
                   _slideshow();
                 } else if (v == 'offline') {
@@ -2538,6 +2752,7 @@ class _ViewerState extends State<_Viewer> {
                 }
               },
               itemBuilder: (_) => [
+                PopupMenuItem(value: 'speed', child: Text('${bangla.value ? 'স্লাইডের গতি' : 'Slide time'}: ${seconds}s')),
                 PopupMenuItem(value: 'slides', child: Text(slides == null ? 'Slideshow' : 'Stop slideshow')),
                 PopupMenuItem(value: 'phone', child: Text(tr('Download to phone'))),
                 PopupMenuItem(value: 'offline', child: Text(tr('Save for offline'))),
