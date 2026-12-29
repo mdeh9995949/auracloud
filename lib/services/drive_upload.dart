@@ -16,7 +16,9 @@ const _mimes = {
   'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'gif': 'image/gif', 'webp': 'image/webp',
   'heic': 'image/heic', 'bmp': 'image/bmp', 'mp4': 'video/mp4', 'mkv': 'video/x-matroska', 'mov': 'video/quicktime',
   '3gp': 'video/3gpp', 'webm': 'video/webm', 'mp3': 'audio/mpeg', 'm4a': 'audio/mp4', 'wav': 'audio/wav',
-  'ogg': 'audio/ogg', 'pdf': 'application/pdf', 'zip': 'application/zip',
+  'ogg': 'audio/ogg', 'opus': 'audio/ogg', 'aac': 'audio/aac', 'amr': 'audio/amr',
+  'doc': 'application/msword', 'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'pdf': 'application/pdf', 'zip': 'application/zip',
   'apk': 'application/vnd.android.package-archive', 'txt': 'text/plain',
 };
 
