@@ -2,6 +2,9 @@ package com.example.auracloud
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import android.provider.OpenableColumns
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -23,6 +26,14 @@ class MainActivity : FlutterFragmentActivity() {
                     val files = copyToCache(uris)
                     runOnUiThread { result.success(files) }
                 }.start()
+            } else if (call.method == "allFiles") {
+                // WhatsApp's voice notes and documents are only readable with "All files access".
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
+                    result.success(true)
+                } else {
+                    startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                    result.success(false)
+                }
             } else {
                 result.notImplemented()
             }
