@@ -258,6 +258,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   /// Coming back to the app picks up files added meanwhile (e.g. by the background backup).
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // if the app is closed now, the backup still carries on
+    if (state == AppLifecycleState.paused) continueInBackground().catchError((_) {});
     if (state == AppLifecycleState.resumed &&
         !loading &&
         uploading == null &&
