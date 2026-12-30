@@ -192,8 +192,15 @@ Future<({int file, int? thumb})> _lookup(int messageId) => _media[messageId] ??=
 final _thumbs = <int, Future<String?>>{};
 
 Future<String?> _thumbnail(_Item item) => _thumbs[item.messages[0]!] ??= () async {
-      final thumb = (await _lookup(item.messages[0]!)).thumb;
-      return thumb == null ? null : await _download(thumb);
+      final message = item.messages[0]!;
+      try {
+        final thumb = (await _lookup(message)).thumb;
+        return thumb == null ? null : await _download(thumb);
+      } catch (_) {
+        _thumbs.remove(message);
+        _media.remove(message);
+        return null;
+      }
     }();
 
 /// Bangla or English, shared by the main page and Settings.
@@ -1137,7 +1144,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
   }
 
   /// A greeting for the time of day and the last backup, at the top of Home.
-  Widget _welcome() {
+  Widget _welcome(List<_Item> all) {
     final hour = DateTime.now().hour;
     final hello = hour >= 5 && hour < 12
         ? 'Good morning'
@@ -1152,11 +1159,42 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         builder: (_, snapshot) {
           final last = snapshot.data?.getString('backup_last')?.split('|');
           final when = last == null ? null : DateTime.fromMillisecondsSinceEpoch(int.parse(last.first));
-          return ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-            title: Text(tr(hello), style: Theme.of(context).textTheme.titleLarge),
-            subtitle: Text(when == null ? tr('No backup yet') : '${tr('Last backup')}: ${_dayLabel(when)}'),
-            trailing: FilledButton.tonal(onPressed: _backupNow, child: Text(tr('Back up'))),
+          final accent = Theme.of(context).colorScheme.primary;
+          final total = all.fold<int>(0, (sum, i) => sum + i.size);
+          const white = TextStyle(color: Colors.white);
+          return Container(
+            margin: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(28),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [accent.withValues(alpha: 1), Color.lerp(accent, const Color(0xFF2FC5A8), .75)!],
+              ),
+              boxShadow: [BoxShadow(color: accent.withValues(alpha: .28), blurRadius: 18, offset: const Offset(0, 8))],
+            ),
+            child: Theme(
+              data: ThemeData.dark(),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(tr(hello), style: white.copyWith(fontSize: 16)),
+                const SizedBox(height: 4),
+                Text(mb(total), style: white.copyWith(fontSize: 34, fontWeight: FontWeight.w800, letterSpacing: -1)),
+                Text('${all.length} ${tr('files')}', style: white),
+                const SizedBox(height: 14),
+                Row(children: [
+                  Expanded(
+                    child: Text(when == null ? tr('No backup yet') : '${tr('Last backup')}: ${_dayLabel(when)}',
+                        style: white.copyWith(fontSize: 13)),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: const Color(0xFF241F4A)),
+                    onPressed: _backupNow,
+                    child: Text(tr('Back up')),
+                  ),
+                ]),
+              ]),
+            ),
           );
         },
       ),
@@ -1592,8 +1630,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         child: MetaData(
           metaData: _Pick(item.id),
           behavior: HitTestBehavior.opaque,
+          child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
           child: Stack(fit: StackFit.expand, children: [
-          ColoredBox(color: Colors.white10, child: _thumbView(item)),
+          ColoredBox(color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .07), child: _thumbView(item)),
           if (item.mime.startsWith('video/'))
             const Center(child: Icon(Icons.play_circle_outline, size: 36, color: Colors.white)),
           if (name)
@@ -1611,7 +1651,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
               color: Colors.black45,
               child: Align(alignment: Alignment.topRight, child: Icon(Icons.check_circle, color: Colors.white)),
             ),
-        ])),
+        ]))),
       );
 
   /// Files and size by kind, shown when the count line is tapped.
@@ -2282,8 +2322,16 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
           return MetaData(
             metaData: _Pick(item.id),
             behavior: HitTestBehavior.opaque,
+            child: Card(
+            margin: const EdgeInsets.fromLTRB(12, 3, 12, 3),
+            elevation: 0,
+            color: Theme.of(context).navigationBarTheme.backgroundColor,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            clipBehavior: Clip.antiAlias,
             child: ListTile(
-            leading: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120)),
+            leading: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: SizedBox.square(dimension: 48, child: _thumbView(item, width: 120))),
             title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text(searching && item.folder.isNotEmpty ? '${mb(item.size)} · ${item.folder}' : mb(item.size),
                 maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -2292,6 +2340,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 ? const Icon(Icons.check_circle)
                 : IconButton(icon: const Icon(Icons.share), onPressed: () => _open(item, share: true)),
             onTap: () => selected.isEmpty ? _view(item, files) : _toggle(item),
+          ),
           ),
           );
         }),
@@ -2545,7 +2594,19 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 child: CustomScrollView(
                 key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large/$recent'),
                 physics: const AlwaysScrollableScrollPhysics(),
-                slivers: home
+                slivers: !loading && error == null && !home && results.isEmpty
+                    ? [
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                            const AuraCloudMascotIcon(size: 120, mood: MascotMood.sleepy),
+                            const SizedBox(height: 12),
+                            Text(bangla.value ? 'এখানে কিছু নেই' : 'Nothing here yet',
+                                style: Theme.of(context).textTheme.titleMedium),
+                          ]),
+                        ),
+                      ]
+                    : home
                     ? _homeSlivers(all)
                     : tab == 1
                         ? (galleryTab == 3 && view.isEmpty ? _albumSlivers(results) : _photoSlivers(results))
@@ -2683,7 +2744,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     final pinned = pins.where((path) => inFolder(path).isNotEmpty).toList()..sort();
     return [
       if (error != null) SliverToBoxAdapter(child: Padding(padding: const EdgeInsets.all(16), child: Text(error!))),
-      _welcome(),
+      _welcome(all),
       if (recentItems.isNotEmpty) ...[
         heading('Recent'),
         SliverToBoxAdapter(
