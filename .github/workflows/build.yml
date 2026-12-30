@@ -6,25 +6,35 @@ on:
     branches: [ "main" ]
 
 permissions:
-  contents: read
+  contents: write   # to keep the TDLib libraries and the latest APK in Releases
   actions: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Add TDLib libraries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          RUN_ID=$(gh run list --workflow tdlib.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          gh run download "$RUN_ID" --name tdlib-jniLibs --dir android/app/src/main/jniLibs
-          test -f android/app/src/main/jniLibs/arm64-v8a/libtdjson.so
-          test -f android/app/src/main/jniLibs/armeabi-v7a/libtdjson.so
+          LIBS=android/app/src/main/jniLibs
+          mkdir -p "$LIBS"
+          if gh release download tdlib --pattern jniLibs.tar.gz; then
+            tar -xzf jniLibs.tar.gz -C "$LIBS"
+          else
+            # first time: take the 90-day artifact and keep a permanent copy
+            RUN_ID=$(gh run list --workflow tdlib.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            gh run download "$RUN_ID" --name tdlib-jniLibs --dir "$LIBS"
+            tar -czf jniLibs.tar.gz -C "$LIBS" .
+            gh release create tdlib jniLibs.tar.gz --title "TDLib libraries" --notes "Used by the APK build. Do not delete." --latest=false
+          fi
+          rm -f jniLibs.tar.gz
+          test -f "$LIBS/arm64-v8a/libtdjson.so"
+          test -f "$LIBS/armeabi-v7a/libtdjson.so"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -49,9 +59,19 @@ jobs:
           APK=build/app/outputs/flutter-apk/app-release.apk
           "$APKSIGNER" sign --ks "$RUNNER_TEMP/key.p12" --ks-pass pass:android --ks-key-alias androiddebugkey "$APK"
           "$APKSIGNER" verify --print-certs "$APK"
+          rm -f "$RUNNER_TEMP/key.p12"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: auracloud-release
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
+
+      - name: Put the APK in Releases (direct download, no ZIP)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk "AuraCloud-$GITHUB_RUN_NUMBER.apk"
+          gh release view app > /dev/null 2>&1 || gh release create app --title "AuraCloud APK" --notes "Latest build" --latest=false
+          gh release view app --json assets --jq '.assets[].name' | while read -r old; do gh release delete-asset app "$old" --yes; done
+          gh release upload app "AuraCloud-$GITHUB_RUN_NUMBER.apk"
