@@ -26,6 +26,11 @@ class MainActivity : FlutterFragmentActivity() {
                     val files = copyToCache(uris)
                     runOnUiThread { result.success(files) }
                 }.start()
+            } else if (call.method == "keepOn") {
+                // the screen must not sleep in the middle of a video
+                val flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                if (call.arguments == true) window.addFlags(flag) else window.clearFlags(flag)
+                result.success(null)
             } else if (call.method == "allFiles") {
                 // WhatsApp's voice notes and documents are only readable with "All files access".
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
