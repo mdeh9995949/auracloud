@@ -50,6 +50,8 @@ ThemeData auraTheme(Brightness brightness) {
     ),
     navigationBarTheme: NavigationBarThemeData(backgroundColor: panel, height: 68),
     bottomSheetTheme: BottomSheetThemeData(backgroundColor: panel, showDragHandle: true),
+    dialogTheme: DialogThemeData(backgroundColor: panel, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28))),
+    listTileTheme: ListTileThemeData(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18))),
     popupMenuTheme: PopupMenuThemeData(color: panel, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
     floatingActionButtonTheme: FloatingActionButtonThemeData(backgroundColor: scheme.primary, foregroundColor: scheme.onPrimary),
     snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
