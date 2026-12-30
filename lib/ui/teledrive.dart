@@ -21,6 +21,7 @@ import 'common.dart';
 import 'mascot.dart';
 import 'offline.dart';
 import 'video_screen.dart';
+import 'video_stream.dart';
 
 // The main page: the storage channel (TeleDrive's format). It adds files and changes the marks in
 // captions (favorite, archive, hidden, trash), which can all be undone. The only thing that deletes
@@ -309,6 +310,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         byMonth = p.getBool('drive_by_month') ?? false;
         askLarge = p.getBool('drive_ask_large') ?? true;
         bangla.value = p.getBool('lang_bn') ?? false;
+        limitCache = p.getBool('drive_limit_cache') ?? true;
+        _trimCache();
         colors = {
           for (final line in p.getStringList('folder_colors') ?? const <String>[])
             line.split('\t').first: int.parse(line.split('\t').last),
@@ -2155,8 +2158,54 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         await saveOffline(item.id, item.name, item.size, await _fetch(item));
       });
 
+  /// Starts a video or song while it downloads. False if it is better opened the normal way.
+  Future<bool> _stream(_Item item) async {
+    if (!item.mime.startsWith('video/') && !item.mime.startsWith('audio/')) return false;
+    if (item.parts != 1 || await offlineCopy(item.id) != null) return false;
+    await cloud.ensureOpen();
+    final id = (await _lookup(item.messages[0]!)).file;
+    final f = await cloud.td.call({'@type': 'getFile', 'file_id': id});
+    if (f['local']?['is_downloading_completed'] == true) return false; // already on the phone
+    final server = await VideoStream.start(id, f['size'] as int);
+    try {
+      if (mounted) {
+        await Navigator.of(context)
+            .push(MaterialPageRoute(builder: (_) => VideoScreen(null, item.name, stream: server.url)));
+      }
+    } finally {
+      await server.close();
+    }
+    return true;
+  }
+
+  bool limitCache = true;
+
+  /// Keeps downloaded copies under about 1 GB by removing the oldest ones.
+  Future<void> _trimCache() async {
+    if (!limitCache) return;
+    try {
+      await cloud.ensureOpen();
+      await cloud.td.call({
+        '@type': 'optimizeStorage',
+        'size': 1073741824,
+        'ttl': -1,
+        'count': -1,
+        'immunity_delay': 3600,
+        'return_deleted_file_statistics': false,
+        'chat_limit': 0,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _toggleLimit() async {
+    setState(() => limitCache = !limitCache);
+    await (await SharedPreferences.getInstance()).setBool('drive_limit_cache', limitCache);
+    await _trimCache();
+  }
+
   Future<void> _open(_Item item, {bool share = false}) async {
     try {
+      if (!share && await _stream(item)) return;
       final file = await _fetchShowingProgress(item);
       if (file == null) return;
       if (share) {
@@ -2377,6 +2426,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   });
                 } else if (v == 'lang') {
                   _toggleLanguage();
+                } else if (v == 'limit') {
+                  _toggleLimit();
                 } else if (v == 'freephone') {
                   _freePhone();
                 } else if (v == 'help') {
@@ -2428,6 +2479,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 PopupMenuItem(value: 'freephone', child: Text(bangla.value ? 'ফোনের জায়গা খালি করুন' : 'Free phone space')),
                 PopupMenuItem(value: 'help', child: Text(bangla.value ? 'সাহায্য' : 'Help')),
+                CheckedPopupMenuItem(
+                    value: 'limit',
+                    checked: limitCache,
+                    child: Text(bangla.value ? 'ক্যাশ ১ GB-এর মধ্যে রাখুন' : 'Keep cache under 1 GB')),
                 PopupMenuItem(value: 'space', child: Text(tr('Free up space'))),
                 PopupMenuItem(value: 'ar', child: Text(tr('Archive'))),
                 PopupMenuItem(value: 'hd', child: Text(tr('Hidden'))),

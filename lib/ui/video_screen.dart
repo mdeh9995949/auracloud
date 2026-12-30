@@ -7,15 +7,18 @@ import '../main.dart' show shareLocalFile;
 
 /// Plays a downloaded video inside the app.
 class VideoScreen extends StatefulWidget {
-  final File file;
+  final File? file; // null while streaming
+  final Uri? stream;
   final String title;
-  const VideoScreen(this.file, this.title, {super.key});
+  const VideoScreen(this.file, this.title, {this.stream, super.key});
   @override
   State<VideoScreen> createState() => _VideoScreenState();
 }
 
 class _VideoScreenState extends State<VideoScreen> {
-  late final VideoPlayerController video = VideoPlayerController.file(widget.file);
+  late final VideoPlayerController video = widget.stream != null
+      ? VideoPlayerController.networkUrl(widget.stream!)
+      : VideoPlayerController.file(widget.file!);
   String? error;
   bool wide = false; // full screen, sideways
 
@@ -87,7 +90,10 @@ class _VideoScreenState extends State<VideoScreen> {
         backgroundColor: Colors.black,
         appBar: wide ? null : AppBar(
           title: Text(widget.title),
-          actions: [IconButton(icon: const Icon(Icons.share), onPressed: () => shareLocalFile(widget.file, widget.title))],
+          actions: [
+            if (widget.file != null)
+              IconButton(icon: const Icon(Icons.share), onPressed: () => shareLocalFile(widget.file!, widget.title)),
+          ],
         ),
         body: SafeArea(
           child: error != null
@@ -101,7 +107,13 @@ class _VideoScreenState extends State<VideoScreen> {
                             child: Center(
                               child: GestureDetector(
                                 onTap: () => value.isPlaying ? video.pause() : video.play(),
-                                child: AspectRatio(aspectRatio: value.aspectRatio, child: VideoPlayer(video)),
+                                child: AspectRatio(
+                                  aspectRatio: value.aspectRatio,
+                                  child: Stack(alignment: Alignment.center, children: [
+                                    VideoPlayer(video),
+                                    if (value.isBuffering) const CircularProgressIndicator(),
+                                  ]),
+                                ),
                               ),
                             ),
                           ),
