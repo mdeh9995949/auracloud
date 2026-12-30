@@ -226,7 +226,7 @@ const _bn = {
   'Select all': 'সব সিলেক্ট', 'Select range': 'মাঝের সব সিলেক্ট',
   'Selection details': 'সিলেক্ট করার হিসাব', 'Download to phone': 'ফোনে ডাউনলোড',
   'Save for offline': 'অফলাইনে রাখুন', 'Rename': 'নাম বদলান', 'Move to folder': 'ফোল্ডারে সরান',
-  'Hide': 'লুকান', 'All': 'সব', 'Albums': 'অ্যালবাম', 'Save a copy to…': 'ফোনের ফোল্ডারে কপি করুন…',
+  'Hide': 'লুকান', 'All': 'সব', 'Albums': 'অ্যালবাম', 'items': 'টি', 'Most items': 'বেশি ফাইল আগে', 'Newest': 'নতুন আগে', 'Save a copy to…': 'ফোনের ফোল্ডারে কপি করুন…',
   'Cancel': 'বাতিল', 'Start': 'শুরু', 'Save': 'সেভ', 'Close': 'বন্ধ', 'Download': 'ডাউনলোড',
   'Move to Trash': 'ট্র্যাশে সরান', 'Delete forever': 'চিরতরে মুছুন', 'Rename folder': 'ফোল্ডারের নাম বদলান',
   'Rename file': 'ফাইলের নাম বদলান', 'New folder name': 'নতুন ফোল্ডারের নাম', '➕ New folder…': '➕ নতুন ফোল্ডার…',
@@ -317,6 +317,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         byMonth = p.getBool('drive_by_month') ?? false;
         askLarge = p.getBool('drive_ask_large') ?? true;
         bangla.value = p.getBool('lang_bn') ?? false;
+        albumSort = p.getString('album_sort') ?? 'count';
         limitCache = p.getBool('drive_limit_cache') ?? true;
         _trimCache();
         colors = {
@@ -1452,7 +1453,11 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 Expanded(
                   child: InkWell(
                     borderRadius: BorderRadius.circular(24),
-                    onTap: () => setState(() => galleryTab = n),
+                    onTap: () => setState(() {
+                      galleryTab = n;
+                      album = null;
+                      selected.clear();
+                    }),
                     child: Container(
                       height: 40,
                       alignment: Alignment.center,
@@ -1469,26 +1474,108 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         ),
       );
 
-  /// Folders that hold photos or videos.
+  String? album; // the album open inside the Gallery
+  String albumSort = 'count'; // 'count', 'new' or 'name'
+
+  static const _albumSorts = {'count': 'Most items', 'new': 'Newest', 'name': 'Name'};
+
+  Future<void> _nextAlbumSort() async {
+    final keys = _albumSorts.keys.toList();
+    setState(() => albumSort = keys[(keys.indexOf(albumSort) + 1) % keys.length]);
+    await (await SharedPreferences.getInstance()).setString('album_sort', albumSort);
+  }
+
+  /// Folders that hold photos or videos, each with its newest picture as the cover.
+  /// [all] is newest first.
   List<Widget> _albumSlivers(List<_Item> all) {
-    final count = <String, int>{}, size = <String, int>{};
+    final items = <String, List<_Item>>{};
     for (final i in all.where((i) => i.isMedia && i.folder.isNotEmpty)) {
-      count[i.folder] = (count[i.folder] ?? 0) + 1;
-      size[i.folder] = (size[i.folder] ?? 0) + i.size;
+      (items[i.folder] ??= []).add(i);
     }
-    final paths = count.keys.toList()..sort((a, b) => count[b]!.compareTo(count[a]!));
+    final paths = items.keys.toList(); // already newest first
+    String name(String path) => path.split('/').last;
+    if (albumSort == 'count') paths.sort((a, b) => items[b]!.length.compareTo(items[a]!.length));
+    if (albumSort == 'name') paths.sort((a, b) => name(a).toLowerCase().compareTo(name(b).toLowerCase()));
+    final ordered = [...paths.where(pins.contains), ...paths.where((p) => !pins.contains(p))];
+    final repeated = <String, int>{};
+    for (final p in paths) {
+      repeated[name(p)] = (repeated[name(p)] ?? 0) + 1;
+    }
+    final text = Theme.of(context).textTheme;
     return [
       SliverPadding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 90),
         sliver: SliverGrid(
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 2, mainAxisSpacing: 10, crossAxisSpacing: 10, mainAxisExtent: 124),
-          delegate: SliverChildBuilderDelegate(childCount: paths.length,
-              (_, i) => _folderCard(paths[i].split('/').last, paths[i], count[paths[i]]!, size[paths[i]]!)),
+              crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: .68),
+          delegate: SliverChildBuilderDelegate(childCount: ordered.length, (_, n) {
+            final path = ordered[n];
+            final list = items[path]!;
+            // two folders with the same name also show their parent
+            final label = repeated[name(path)]! > 1 && path.contains('/')
+                ? path.split('/').reversed.take(2).toList().reversed.join('/')
+                : name(path);
+            return Material(
+              color: Theme.of(context).navigationBarTheme.backgroundColor,
+              borderRadius: BorderRadius.circular(20),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(20),
+                onTap: () => setState(() => album = path),
+                onLongPress: () => _togglePin(path),
+                child: Padding(
+                  padding: const EdgeInsets.all(7),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    AspectRatio(
+                      aspectRatio: 1,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(15),
+                        child: Stack(fit: StackFit.expand, children: [
+                          ColoredBox(color: Theme.of(context).colorScheme.onSurface.withValues(alpha: .07)),
+                          _thumbView(list.first),
+                          if (pins.contains(path))
+                            const Align(alignment: Alignment.topRight, child: Padding(padding: EdgeInsets.all(4), child: Icon(Icons.push_pin, size: 16, color: Colors.white))),
+                        ]),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: text.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                    Text('${list.length} ${tr('items')}', maxLines: 1, style: text.bodySmall),
+                  ]),
+                ),
+              ),
+            );
+          }),
         ),
       ),
     ];
   }
+
+  /// Under the Gallery bar: the sort choice, or the name of the open album with a way back.
+  Widget _albumHeader() => Padding(
+        padding: const EdgeInsets.fromLTRB(8, 0, 12, 4),
+        child: album == null
+            ? Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: _nextAlbumSort,
+                  icon: const Icon(Icons.sort, size: 18),
+                  label: Text(tr(_albumSorts[albumSort]!)),
+                ),
+              )
+            : Row(children: [
+                IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: () => setState(() {
+                    album = null;
+                    selected.clear();
+                  }),
+                ),
+                Expanded(
+                  child: Text(album!.split('/').last,
+                      maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleLarge),
+                ),
+              ]),
+      );
 
   Map<String, int> colors = {}; // folder path -> chosen color
 
@@ -2404,6 +2491,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
         if (didPop) return;
         if (selected.isNotEmpty) {
           if (uploading == null) setState(selected.clear);
+        } else if (tab == 1 && galleryTab == 3 && album != null) {
+          setState(() => album = null);
         } else if (filtered) {
           _clearFilters();
         } else if (query != null) {
@@ -2572,6 +2661,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
           if (tab == 0 && view.isEmpty && folder.isNotEmpty && query == null && !filtered && selected.isEmpty)
             _breadcrumb(),
           if (tab == 1 && view.isEmpty) _galleryBar(),
+          if (tab == 1 && view.isEmpty && galleryTab == 3) _albumHeader(),
           if (filtered)
             Wrap(spacing: 8, children: [
               InputChip(
@@ -2592,7 +2682,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 thickness: 10,
                 radius: const Radius.circular(5),
                 child: CustomScrollView(
-                key: PageStorageKey('$tab/$folder/$words/$kind/$month/$duplicates/$large/$recent'),
+                key: PageStorageKey('$tab/$folder/$galleryTab/$album/$words/$kind/$month/$duplicates/$large/$recent'),
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: !loading && error == null && !home && results.isEmpty
                     ? [
@@ -2609,7 +2699,11 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                     : home
                     ? _homeSlivers(all)
                     : tab == 1
-                        ? (galleryTab == 3 && view.isEmpty ? _albumSlivers(results) : _photoSlivers(results))
+                        ? (galleryTab != 3 || view.isNotEmpty
+                            ? _photoSlivers(results)
+                            : album == null
+                                ? _albumSlivers(results)
+                                : _photoSlivers(results.where((i) => i.folder == album).toList()))
                         : _fileSlivers(results, searching: words.isNotEmpty || filtered || tab == 2),
               ),
               )),
