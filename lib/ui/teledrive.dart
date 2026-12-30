@@ -1577,6 +1577,29 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
               ]),
       );
 
+  /// A spreadsheet of every listed file, as a record to keep outside Telegram.
+  Future<void> _exportList() async {
+    if (!_drive.finished) {
+      toast(bangla.value ? 'তালিকা পড়া শেষ হওয়া পর্যন্ত অপেক্ষা করুন' : 'Wait until the list has finished loading');
+      return;
+    }
+    String cell(Object v) => '"${'$v'.replaceAll('"', '""')}"';
+    final rows = StringBuffer('\uFEFFName,Folder,Size (bytes),Date,SHA-256\n');
+    var count = 0;
+    for (final i in _drive.byId.values.where((i) => i.box.isEmpty && _visible(i))) {
+      final date = DateTime.fromMillisecondsSinceEpoch(i.modified).toIso8601String().split('T').first;
+      rows.writeln([i.name, i.folder, i.size, date, i.hash ?? ''].map(cell).join(','));
+      count++;
+    }
+    try {
+      final saved = await FilePicker.platform.saveFile(
+          fileName: 'auracloud-files.csv', bytes: utf8.encode(rows.toString()));
+      if (saved != null) toast(bangla.value ? '$count টি ফাইলের তালিকা সেভ হলো' : 'Saved a list of $count files');
+    } catch (e) {
+      toast('$e');
+    }
+  }
+
   Map<String, int> colors = {}; // folder path -> chosen color
 
   Future<void> _toggleLanguage() async {
@@ -2568,6 +2591,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   _toggleLimit();
                 } else if (v == 'freephone') {
                   _freePhone();
+                } else if (v == 'export') {
+                  _exportList();
                 } else if (v == 'help') {
                   _help();
                 } else if (v == 'shuffle') {
@@ -2616,6 +2641,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 if (tab == 0) PopupMenuItem(value: 'sort', child: Text(tr('Sort by…'))),
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 PopupMenuItem(value: 'freephone', child: Text(bangla.value ? 'ফোনের জায়গা খালি করুন' : 'Free phone space')),
+                PopupMenuItem(value: 'export', child: Text(bangla.value ? 'ফাইলের তালিকা সেভ করুন' : 'Export file list')),
                 PopupMenuItem(value: 'help', child: Text(bangla.value ? 'সাহায্য' : 'Help')),
                 CheckedPopupMenuItem(
                     value: 'limit',
