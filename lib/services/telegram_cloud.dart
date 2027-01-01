@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'chunker.dart';
 import 'td_client.dart';
+import 'td_guard.dart';
 
 export 'td_client.dart' show TdException;
 
@@ -21,7 +22,6 @@ const kLabelColors = [0x6FB9F0, 0xFFD67E, 0xCB86DB, 0x8EEE98, 0xFF93B2, 0xFB6F5F
 const kStorageTitle = 'AuraCloud Storage';
 const kBackupsFolder = 'Backups';
 const kAuthReady = 'authorizationStateReady';
-const _kLock = 'td_lock';
 
 class CloudFolder {
   final int threadId;
@@ -60,9 +60,9 @@ class TelegramCloud {
   String? _apiHash;
   bool _background = false, _started = false, _paramsSent = false;
   int _busy = 0;
-  Timer? _hb;
+  StreamSubscription<Map<String, dynamic>>? _updatesSub;
+  final _guard = TdGuard();
   Future<void>? _opening;
-  final _owner = const Uuid().v4();
   final _sendDone = <int, Completer<void>>{};
 
   bool get isOpen => _started;
@@ -82,7 +82,7 @@ class TelegramCloud {
 
   Future<void> _open() async {
     if (_started) return;
-    if (!await _acquire(wait: _background ? Duration.zero : const Duration(minutes: 3))) {
+    if (!await _guard.acquire(wait: _background ? Duration.zero : const Duration(minutes: 3))) {
       throw TdBusyException();
     }
     td = TdClient();
@@ -90,12 +90,11 @@ class TelegramCloud {
     try {
       await td.start();
     } catch (_) {
-      await _release();
+      _guard.release();
       rethrow;
     }
     _started = true;
-    _hb = Timer.periodic(const Duration(seconds: 20), (_) => _touchLock());
-    td.updates.listen(_onUpdate);
+    _updatesSub = td.updates.listen(_onUpdate);
     // TDLib only starts delivering updates after the first request.
     final st = await td.call({'@type': 'getAuthorizationState'});
     await _handleAuth(st['@type'] as String);
@@ -127,12 +126,24 @@ class TelegramCloud {
       await td.call({'@type': 'close'}).timeout(const Duration(seconds: 10));
     } catch (_) {}
     await closed;
-    _hb?.cancel();
+    await _updatesSub?.cancel();
+    _updatesSub = null;
+    for (final send in _sendDone.values) {
+      if (!send.isCompleted) send.completeError(TdException(0, 'Telegram client is closed'));
+    }
+    _sendDone.clear();
     td.dispose();
     _started = false;
     _paramsSent = false;
     state = 'authorizationStateClosed';
-    await _release();
+    _guard.release();
+  }
+
+  /// For an owner that is finished for good (the background job).
+  Future<void> dispose() async {
+    await close();
+    await authState.close();
+    await authErrors.close();
   }
 
   // ---- auth ------------------------------------------------------------------------------
@@ -148,14 +159,14 @@ class TelegramCloud {
               TdException(u['error']['code'] as int? ?? 0, '${u['error']['message']}'));
       }
     } catch (e) {
-      authErrors.add('$e');
+      if (!authErrors.isClosed) authErrors.add('$e');
     }
   }
 
   Future<void> _handleAuth(String s) async {
     state = s;
     if (s == kAuthReady) wasReady = true;
-    authState.add(s);
+    if (!authState.isClosed) authState.add(s);
     if (s == 'authorizationStateWaitTdlibParameters' && !_paramsSent) {
       _paramsSent = true;
       final dir = await getApplicationSupportDirectory();
@@ -211,39 +222,6 @@ class TelegramCloud {
   Future<void> sendPhone(String phone) => td.call({'@type': 'setAuthenticationPhoneNumber', 'phone_number': phone});
   Future<void> sendCode(String code) => td.call({'@type': 'checkAuthenticationCode', 'code': code});
   Future<void> sendPassword(String pw) => td.call({'@type': 'checkAuthenticationPassword', 'password': pw});
-
-  // ---- cross-isolate lock (WorkManager isolate vs UI isolate must never share TDLib) --------
-  Future<bool> _acquire({required Duration wait}) async {
-    final p = await SharedPreferences.getInstance();
-    final end = DateTime.now().add(wait);
-    while (true) {
-      await p.reload();
-      final v = (p.getString(_kLock) ?? '').split('|');
-      final owner = v.first;
-      final ts = v.length > 1 ? int.tryParse(v[1]) ?? 0 : 0;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      // There is only ever one app screen, so a lock left by an earlier screen is dead:
-      // take it at once. A lock held by the background backup is still respected.
-      final deadScreen = !_background && v.length > 2 && v[2] == 'ui';
-      if (owner.isEmpty || owner == _owner || deadScreen || now - ts > 60000) {
-        await p.setString(_kLock, '$_owner|$now|${_background ? 'bg' : 'ui'}');
-        return true;
-      }
-      if (DateTime.now().isAfter(end)) return false;
-      await Future<void>.delayed(const Duration(seconds: 2));
-    }
-  }
-
-  Future<void> _touchLock() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setString(_kLock, '$_owner|${DateTime.now().millisecondsSinceEpoch}|${_background ? 'bg' : 'ui'}');
-  }
-
-  Future<void> _release() async {
-    final p = await SharedPreferences.getInstance();
-    await p.reload();
-    if ((p.getString(_kLock) ?? '').startsWith('$_owner|')) await p.setString(_kLock, '');
-  }
 
   // ---- storage chat + folders ------------------------------------------------------------
   Map<String, dynamic> _req0(Map<String, dynamic> r) => r;
@@ -428,7 +406,19 @@ class TelegramCloud {
       });
 
   /// Posts [file] with [caption] to a chat and waits until Telegram has it.
-  Future<void> sendDocument(int chat, File file, String caption, {File? thumbnail}) => _track(() async {
+  Future<void> sendDocument(int chat, File file, String caption, {File? thumbnail}) async {
+    for (var attempt = 1;; attempt++) {
+      try {
+        return await _sendOnce(chat, file, caption, thumbnail: thumbnail);
+      } on TdException catch (e) {
+        final wait = TdClient.floodDelay(e);
+        if (wait == null || attempt >= 4 || wait > const Duration(minutes: 5)) rethrow;
+        await Future<void>.delayed(wait);
+      }
+    }
+  }
+
+  Future<void> _sendOnce(int chat, File file, String caption, {File? thumbnail}) => _track(() async {
         await ensureOpen();
         await td.call({'@type': 'getChat', 'chat_id': chat});
         final m = await td.call({

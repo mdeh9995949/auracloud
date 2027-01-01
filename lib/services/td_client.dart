@@ -48,14 +48,21 @@ class TdClient {
   }
 
   void _onMessage(dynamic raw) {
-    final j = jsonDecode(raw as String) as Map<String, dynamic>;
+    final Object? j;
+    try {
+      j = jsonDecode(raw as String);
+    } on FormatException {
+      return;
+    }
+    if (j is! Map<String, dynamic>) return;
     final cid = j['@client_id'];
     if (cid != null && cid != _id) return;
-    final extra = j['@extra'] as String?;
+    final extra = j['@extra']?.toString();
     final waiter = extra == null ? null : _pending.remove(extra);
     if (waiter != null) {
       if (j['@type'] == 'error') {
-        waiter.completeError(TdException(j['code'] as int? ?? 0, j['message'] as String? ?? 'Unknown error'));
+        final code = j['code'];
+        waiter.completeError(TdException(code is int ? code : 0, '${j['message'] ?? 'Unknown error'}'));
       } else {
         waiter.complete(j);
       }
@@ -75,8 +82,33 @@ class TdClient {
     }
   }
 
-  /// Sends a request; completes with the response, or fails with [TdException].
-  Future<Map<String, dynamic>> call(Map<String, dynamic> req) {
+  /// How long Telegram asked us to wait, if [e] is a flood-wait error. [Assumption] TDLib reports
+  /// it as code 429 "Too Many Requests: retry after N" (or FLOOD_WAIT_N).
+  static Duration? floodDelay(TdException e) {
+    final m = RegExp(r'(?:retry after |FLOOD_WAIT_)(\d+)').firstMatch(e.message);
+    final seconds = m == null ? (e.code == 429 ? 5 : null) : int.parse(m[1]!);
+    return seconds == null ? null : Duration(seconds: seconds + 1);
+  }
+
+  /// Sends a request. Flood waits are always retried (the request was refused, so repeating it is
+  /// safe); server errors only for reads. A timeout is never retried.
+  Future<Map<String, dynamic>> call(Map<String, dynamic> req, {Duration? timeout}) async {
+    final type = '${req['@type']}';
+    final read = type.startsWith('get') || type.startsWith('search') || type == 'downloadFile';
+    final limit = timeout ?? (req['synchronous'] == true ? const Duration(hours: 1) : const Duration(seconds: 90));
+    for (var attempt = 1;; attempt++) {
+      try {
+        return await _once(req, limit);
+      } on TdException catch (e) {
+        final flood = floodDelay(e);
+        final wait = flood ?? (read && e.code >= 500 ? Duration(seconds: 1 << attempt) : null);
+        if (wait == null || attempt >= 4 || wait > const Duration(minutes: 5) || _disposed) rethrow;
+        await Future<void>.delayed(wait);
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> _once(Map<String, dynamic> req, Duration limit) {
     if (_disposed) return Future.error(TdException(0, 'Telegram client is closed'));
     final key = '${_extra++}';
     final c = Completer<Map<String, dynamic>>();
@@ -84,7 +116,10 @@ class TdClient {
     final s = jsonEncode({...req, '@extra': key}).toNativeUtf8();
     _send(_id, s);
     malloc.free(s);
-    return c.future;
+    return c.future.timeout(limit, onTimeout: () {
+      _pending.remove(key);
+      throw TdException(408, 'Telegram did not answer in time');
+    });
   }
 
   void dispose() {
@@ -92,10 +127,11 @@ class TdClient {
     _disposed = true;
     _isolate?.kill(priority: Isolate.immediate);
     _port?.close();
-    for (final c in _pending.values) {
-      c.completeError(TdException(0, 'Telegram client is closed'));
-    }
+    final waiting = _pending.values.toList();
     _pending.clear();
+    for (final c in waiting) {
+      if (!c.isCompleted) c.completeError(TdException(0, 'Telegram client is closed'));
+    }
     _updates.close();
   }
 }
