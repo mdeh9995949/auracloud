@@ -164,9 +164,16 @@ class FaceService {
   }
 
   Future<int> _processJpeg(Uint8List jpg, String source) async {
-    final tmp = File('${(await getTemporaryDirectory()).path}/face_scan.jpg');
-    await tmp.writeAsBytes(jpg, flush: true);
-    final faces = await _detector!.processImage(InputImage.fromFilePath(tmp.path));
+    final tmp = File('${(await getTemporaryDirectory()).path}/face_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 32)}.jpg');
+    final List<Face> faces;
+    try {
+      await tmp.writeAsBytes(jpg, flush: true);
+      final detector = _detector;
+      if (detector == null) return 0; // disposed meanwhile
+      faces = await detector.processImage(InputImage.fromFilePath(tmp.path));
+    } finally {
+      if (await tmp.exists()) await tmp.delete();
+    }
     if (faces.isEmpty) return 0;
     final image = img.decodeImage(jpg);
     if (image == null) return 0;

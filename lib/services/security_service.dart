@@ -1,6 +1,7 @@
 // App lock (salted PIN + biometrics) and cache cleanup.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart' show PlatformException;
@@ -21,13 +22,29 @@ String _hash(String salt, String pin) {
   return base64.encode(d);
 }
 
+const _iterations = 60000;
+
+/// PBKDF2-HMAC-SHA256, one 32-byte block, stored as "v2:iterations:hash".
+Future<String> _derive(String salt, String pin, int rounds) => Isolate.run(() {
+      final mac = Hmac(sha256, utf8.encode(pin));
+      var u = mac.convert([...base64.decode(salt), 0, 0, 0, 1]).bytes;
+      final out = List<int>.of(u);
+      for (var i = 1; i < rounds; i++) {
+        u = mac.convert(u).bytes;
+        for (var j = 0; j < out.length; j++) {
+          out[j] ^= u[j];
+        }
+      }
+      return 'v2:$rounds:${base64.encode(out)}';
+    });
+
 Future<bool> hasPin() async => await _store.read(key: 'pin_hash') != null;
 
 Future<void> setPin(String pin) async {
   final r = Random.secure();
   final salt = base64.encode(List<int>.generate(16, (_) => r.nextInt(256)));
   await _store.write(key: 'pin_salt', value: salt);
-  await _store.write(key: 'pin_hash', value: _hash(salt, pin));
+  await _store.write(key: 'pin_hash', value: await _derive(salt, pin, _iterations));
   await _store.write(key: 'pin_fails', value: '0');
   await _store.write(key: 'pin_lock_until', value: '0');
 }
@@ -50,12 +67,15 @@ Future<PinResult> verifyPin(String pin) async {
   final salt = await _store.read(key: 'pin_salt');
   final stored = await _store.read(key: 'pin_hash');
   if (salt == null || stored == null) return PinResult.ok;
-  final h = _hash(salt, pin);
+  // PINs saved by earlier versions are still accepted once, then upgraded
+  final old = !stored.startsWith('v2:');
+  final h = old ? _hash(salt, pin) : await _derive(salt, pin, int.parse(stored.split(':')[1]));
   var diff = h.length ^ stored.length; // constant-time compare
   for (var i = 0; i < min(h.length, stored.length); i++) {
     diff |= h.codeUnitAt(i) ^ stored.codeUnitAt(i);
   }
   if (diff == 0) {
+    if (old) await _store.write(key: 'pin_hash', value: await _derive(salt, pin, _iterations));
     await _store.write(key: 'pin_fails', value: '0');
     return PinResult.ok;
   }

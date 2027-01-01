@@ -1,5 +1,6 @@
 import 'dart:io';
 // Album-filtered auto-backup + the WorkManager entry point.
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -36,17 +37,18 @@ Future<void> schedule({bool replace = false}) async {
 void callbackDispatcher() {
   Workmanager().executeTask((task, inputData) async {
     WidgetsFlutterBinding.ensureInitialized();
-    try {
-      if (task != 'aura_continue') await checkOnThisDay();
-    } catch (e) {
-      debugPrint('AuraCloud memories failed: $e');
-    }
+    // backup first: a slow or failing memories check must not use up its time
     try {
       final started = DateTime.now().millisecondsSinceEpoch;
       await runBackgroundBackup();
       await _notifyBackup(started);
     } catch (e) {
-      debugPrint('AuraCloud backup failed: $e');
+      _log('backup failed', e);
+    }
+    try {
+      if (task != 'aura_continue') await checkOnThisDay().timeout(const Duration(minutes: 1));
+    } catch (e) {
+      _log('memories failed', e);
     }
     return true; // never ask WorkManager to retry-storm; the next period runs again
   });
@@ -76,8 +78,13 @@ Future<void> runBackgroundBackup() async {
   } on TdBusyException {
     return; // the app is using Telegram right now
   } finally {
-    await cloud.close();
+    await cloud.dispose();
   }
+}
+
+/// Debug builds only, and never a file name or path.
+void _log(String what, Object error) {
+  if (kDebugMode) debugPrint('AuraCloud $what (${error.runtimeType})');
 }
 
 /// What the running (or last finished) backup is doing.
@@ -221,7 +228,7 @@ class BackupService {
           await p.setStringList(_kDone, done.toList());
           inRow = 0;
         } catch (e) {
-          debugPrint('Backup skipped ${a.id}: $e');
+          _log('skipped a file', e);
           failed++;
           inRow++;
           error = '$current: $e';
