@@ -81,7 +81,7 @@ class _Drive {
       'waiting': {for (final e in waitingParts.entries) e.key: {for (final p in e.value.entries) '${p.key}': p.value}},
     });
     final file = await _file;
-    final temp = await File('${file.path}.tmp').writeAsString(data);
+    final temp = await File('${file.path}.tmp').writeAsString(data, flush: true);
     await temp.rename(file.path);
   }
 
