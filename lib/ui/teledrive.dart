@@ -19,6 +19,7 @@ import '../services/drive_upload.dart';
 import '../services/security_service.dart';
 import '../services/telegram_cloud.dart';
 import 'audio_screen.dart';
+import 'chats_screen.dart';
 import 'common.dart';
 import 'mascot.dart';
 import 'offline.dart';
@@ -2697,6 +2698,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   _freePhone();
                 } else if (v == 'export') {
                   _exportList();
+                } else if (v == 'chats') {
+                  Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ChatsScreen()));
                 } else if (v == 'music') {
                   _allAudio();
                 } else if (v == 'help') {
@@ -2748,6 +2751,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 PopupMenuItem(value: 'freephone', child: Text(bangla.value ? 'ফোনের জায়গা খালি করুন' : 'Free phone space')),
                 PopupMenuItem(value: 'export', child: Text(bangla.value ? 'ফাইলের তালিকা সেভ করুন' : 'Export file list')),
+                PopupMenuItem(value: 'chats', child: Text(bangla.value ? 'গ্রুপ ও চ্যানেল' : 'Groups & channels')),
                 PopupMenuItem(value: 'music', child: Text(bangla.value ? 'অডিও প্লেয়ার' : 'Audio player')),
                 PopupMenuItem(value: 'help', child: Text(bangla.value ? 'সাহায্য' : 'Help')),
                 CheckedPopupMenuItem(
@@ -3018,6 +3022,9 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
               })),
       ]),
       _panel([
+        _row(Icons.forum_rounded, _folderColors[4], bangla.value ? 'গ্রুপ ও চ্যানেল' : 'Groups & channels',
+            bangla.value ? 'অন্য চ্যাটের ছবি ও ভিডিও' : 'Photos and videos from your chats',
+            () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ChatsScreen()))),
         _row(Icons.star_rounded, _folderColors[2], 'Favorites', 'Files you starred', () => setState(() {
               tab = 0;
               favoritesOnly = true;
