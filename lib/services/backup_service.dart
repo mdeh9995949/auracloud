@@ -70,7 +70,6 @@ Future<void> runBackgroundBackup() async {
   try {
     await cloud.init(apiId: id, apiHash: hash, background: true);
     await cloud.waitReady();
-    await cloud.ensureStorage(); // also creates the "Backups" folder
     // Android stops a background job after 10 minutes, so stop early and queue the rest.
     await BackupService(cloud).run(budget: const Duration(minutes: 8));
   } on LoginRequiredException {
