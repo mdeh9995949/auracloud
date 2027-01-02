@@ -17,6 +17,7 @@ import '../services/backup_service.dart';
 import '../services/drive_upload.dart';
 import '../services/security_service.dart';
 import '../services/telegram_cloud.dart';
+import 'audio_screen.dart';
 import 'common.dart';
 import 'mascot.dart';
 import 'offline.dart';
@@ -2353,8 +2354,38 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     await _trimCache();
   }
 
+  // by extension too: some voice notes were uploaded without an audio type
+  static bool _isAudio(_Item i) =>
+      i.mime.startsWith('audio/') ||
+      const {'mp3', 'm4a', 'aac', 'wav', 'ogg', 'opus', 'amr', 'flac'}.contains(i.name.split('.').last.toLowerCase());
+
+  /// Plays [list] starting at [item] and shows the player.
+  Future<void> _playAudio(_Item item, List<_Item> list) async {
+    final songs = list.where(_isAudio).toList();
+    final start = songs.indexWhere((i) => i.id == item.id);
+    if (start < 0) songs.insert(0, item);
+    AudioCenter.instance.play([for (final i in songs) Track(i.id, i.name, () => _fetch(i))], start < 0 ? 0 : start);
+    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AudioScreen()));
+  }
+
+  /// Every audio file in the cloud, newest first.
+  Future<void> _allAudio() async {
+    final songs = _drive.byId.values.where((i) => i.box.isEmpty && _visible(i) && _isAudio(i)).toList()
+      ..sort((a, b) => b.modified.compareTo(a.modified));
+    if (songs.isEmpty) {
+      toast(bangla.value ? 'কোনো অডিও ফাইল নেই' : 'No audio files yet');
+      return;
+    }
+    await _playAudio(songs.first, songs);
+  }
+
   Future<void> _open(_Item item, {bool share = false}) async {
     try {
+      if (!share && _isAudio(item)) {
+        await _playAudio(item, listed);
+        return;
+      }
+      if (item.mime.startsWith('video/')) AudioCenter.instance.pause();
       if (!share && await _stream(item)) return;
       final file = await _fetchShowingProgress(item);
       if (file == null) return;
@@ -2593,6 +2624,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   _freePhone();
                 } else if (v == 'export') {
                   _exportList();
+                } else if (v == 'music') {
+                  _allAudio();
                 } else if (v == 'help') {
                   _help();
                 } else if (v == 'shuffle') {
@@ -2642,6 +2675,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                 if (tab == 0) PopupMenuItem(value: 'grid', child: Text(grid ? 'Show as list' : 'Show as grid')),
                 PopupMenuItem(value: 'freephone', child: Text(bangla.value ? 'ফোনের জায়গা খালি করুন' : 'Free phone space')),
                 PopupMenuItem(value: 'export', child: Text(bangla.value ? 'ফাইলের তালিকা সেভ করুন' : 'Export file list')),
+                PopupMenuItem(value: 'music', child: Text(bangla.value ? 'অডিও প্লেয়ার' : 'Audio player')),
                 PopupMenuItem(value: 'help', child: Text(bangla.value ? 'সাহায্য' : 'Help')),
                 CheckedPopupMenuItem(
                     value: 'limit',
@@ -2736,9 +2770,10 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
             ),
           ),
         ]),
-        bottomNavigationBar: view.isNotEmpty
-            ? null
-            : SafeArea(
+        bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
+          const AudioMiniBar(),
+          if (view.isEmpty)
+            SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
                   child: ClipRRect(
@@ -2747,6 +2782,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+        ]),
       ),
     );
   }
