@@ -11,7 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 const kEmbedDim = 192;
-const kMatchThreshold = 0.65; // similarity threshold; raise for stricter grouping
+const kMatchThreshold = 0.8; // similarity threshold; raise for stricter grouping
 const kMinFacePx = 48; // ignore tiny faces
 const _kMaxSide = 1024;
 
@@ -219,7 +219,9 @@ class FaceService {
       raw.add(px.b / 255.0);
     }
     if (raw.length != kEmbedDim) return null;
-    return _normalize(raw);
+    // take the average away first, or every skin-coloured crop looks alike
+    final mean = raw.reduce((a, b) => a + b) / raw.length;
+    return _normalize([for (final x in raw) x - mean]);
   }
 
   void _assign(List<double> e, FaceEntry entry) {
