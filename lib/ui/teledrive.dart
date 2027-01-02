@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
@@ -335,7 +336,7 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
       if (call.method == 'shared') await _takeShared();
     });
     _takeShared();
-    _sync();
+    _sync().then((_) => _offerResume());
   }
 
   @override
@@ -556,6 +557,8 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
       'details': 'Folder details',
       'select': 'Open and select its files',
       'color': bangla.value ? 'ফোল্ডারের রং বদলান' : 'Change folder color',
+      if (view.isEmpty) 'hd': bangla.value ? 'ফোল্ডার লুকান' : 'Hide folder',
+      if (view.isEmpty) 'ar': bangla.value ? 'ফোল্ডার আর্কাইভ করুন' : 'Archive folder',
       if (view.isEmpty) 'rename': 'Rename folder',
       if (view.isEmpty) 'move': 'Move folder into…',
     });
@@ -563,7 +566,9 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     final inside = _drive.byId.values
         .where((i) => i.box == view && _visible(i) && (i.folder == path || i.folder.startsWith('$path/')))
         .toList();
-    if (choice == 'color') {
+    if (choice == 'hd' || choice == 'ar') {
+      await _moveFolderTo(inside, choice);
+    } else if (choice == 'color') {
       await _pickColor(path);
     } else if (choice == 'rename') {
       await _renameFolder(path);
@@ -1601,6 +1606,30 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _moveFolderTo(List<_Item> files, String mark) async {
+    if (uploading != null || loading) {
+      toast(bangla.value ? 'আপডেট শেষ হওয়া পর্যন্ত অপেক্ষা করুন' : 'Wait until the update has finished');
+      return;
+    }
+    final bn = bangla.value;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bn ? '${files.length} টি ফাইল সরাবেন?' : 'Move ${files.length} files?'),
+        content: Text(bn ? 'Hidden বা Archive থেকে ফেরত আনা যাবে।' : 'You can bring them back from Hidden or Archive.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(bn ? 'বাতিল' : 'Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(bn ? 'সরান' : 'Move')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => selected
+      ..clear()
+      ..addAll(files.map((i) => i.id)));
+    await _mark(mark, true);
+  }
+
   Map<String, int> colors = {}; // folder path -> chosen color
 
   Future<void> _toggleLanguage() async {
@@ -2128,6 +2157,32 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     await _uploadPaths([for (final f in picked.files) if (f.path != null) f.path!], folder);
   }
 
+  Future<void> _savePending(String target, List<String> paths) async {
+    final p = await SharedPreferences.getInstance();
+    paths.isEmpty ? await p.remove('pending_upload') : await p.setStringList('pending_upload', [target, ...paths]);
+  }
+
+  Future<void> _offerResume() async {
+    final saved = (await SharedPreferences.getInstance()).getStringList('pending_upload');
+    if (saved == null || saved.length < 2 || !mounted || uploading != null) return;
+    final paths = [for (final path in saved.skip(1)) if (File(path).existsSync()) path];
+    if (paths.isEmpty) return _savePending('', const []);
+    final bn = bangla.value;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bn ? '${paths.length} টি আপলোড বাকি আছে' : '${paths.length} uploads did not finish'),
+        content: Text(saved.first),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(bn ? 'বাদ দিন' : 'Discard')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(bn ? 'চালু করুন' : 'Resume')),
+        ],
+      ),
+    );
+    if (go == true && mounted) await _uploadPaths(paths, saved.first);
+    if (go == false) await _savePending('', const []);
+  }
+
   Future<void> _uploadPaths(List<String> paths, String target) async {
     var uploaded = 0;
     cancelUpload = false;
@@ -2135,12 +2190,15 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     try {
       final index = await DriveIndex.load();
       if (index == null) throw StateError('Wait until the list has finished loading, then try again.');
+      await _savePending(target, paths);
       for (var i = 0; i < paths.length && !cancelUpload; i++) {
         final name = paths[i].split('/').last;
         if (mounted) setState(() => uploading = 'Uploading ${i + 1} of ${paths.length}: $name');
         await uploadToDrive(cloud, index, File(paths[i]), name: name, folderPath: target);
         uploaded++;
+        await _savePending(target, paths.sublist(i + 1));
       }
+      if (cancelUpload) await _savePending(target, const []);
       toast('Uploaded $uploaded file${uploaded == 1 ? '' : 's'}');
     } catch (e) {
       toast('Upload failed after $uploaded: $e');
@@ -2193,7 +2251,22 @@ class _DriveHomeState extends State<DriveHome> with WidgetsBindingObserver {
     return path;
   }
 
+  final verified = <String>{};
+
+  /// The downloaded file, checked against the SHA-256 in its caption (up to 500 MB).
   Future<File> _fetch(_Item item) async {
+    final file = await _fetchRaw(item);
+    if (item.hash == null || item.size > 500 * 1024 * 1024 || verified.contains(file.path)) return file;
+    if (await _sha256Of(file.path) != item.hash) {
+      await file.delete(); // it is fetched again next time
+      _media.clear();
+      throw StateError(bangla.value ? 'ডাউনলোড নষ্ট হয়েছে, আবার চেষ্টা করুন' : 'The download was damaged. Try again.');
+    }
+    verified.add(file.path);
+    return file;
+  }
+
+  Future<File> _fetchRaw(_Item item) async {
     final saved = await offlineCopy(item.id);
     if (saved != null) return saved;
     if (!item.complete) throw StateError('Not all parts have been found yet');
@@ -3211,3 +3284,7 @@ class _Pick {
   final String id;
   const _Pick(this.id);
 }
+
+/// Off the screen's thread, so that hashing a large file does not freeze it.
+Future<String> _sha256Of(String path) =>
+    Isolate.run(() async => (await sha256.bind(File(path).openRead()).first).toString());
